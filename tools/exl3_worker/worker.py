@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -52,13 +54,18 @@ if _env_root and Path(_env_root).is_dir():
         sys.path.insert(0, p)
 
 
+_stdout_lock = threading.Lock()
+
+
 def _log(msg: str) -> None:
     print(f"[exl3_worker] {msg}", file=sys.stderr, flush=True)
 
 
 def _reply(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _stdout_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _ok(req_id: Any = None, **kwargs: Any) -> None:
@@ -95,6 +102,10 @@ class WorkerState:
 
 
 STATE = WorkerState()
+
+# stdin reader → CUDA loop. Generate/chat jobs share one Generator.iterate() batch.
+_incoming: queue.Queue[dict[str, Any] | None] = queue.Queue()
+_inflight: dict[Any, dict[str, Any]] = {}
 
 
 def _unload() -> None:
@@ -284,77 +295,118 @@ def _try_hf_chat_template(messages: list[dict], add_generation_prompt: bool = Tr
     return None
 
 
-def _generate(
-    prompt: str,
-    max_new_tokens: int = 256,
-    temperature: float = 0.7,
-    top_p: float = 0.9,
-    top_k: int = 0,
-    stop: Any = None,
-) -> dict[str, Any]:
-    if not STATE.loaded:
-        raise RuntimeError("No model loaded")
+def _count_ids(ids: Any) -> int:
+    if hasattr(ids, "numel"):
+        return int(ids.numel())
+    if hasattr(ids, "shape"):
+        return int(ids.shape[-1])
+    return len(ids)
 
-    sampler = _make_sampler(temperature, top_p, top_k)
-    stops = _stop_conditions(stop)
-    t0 = time.perf_counter()
 
-    prompt_ids = STATE.tokenizer.encode(prompt, encode_special_tokens=True)
-    if hasattr(prompt_ids, "numel"):
-        n_prompt = int(prompt_ids.numel())
-    elif hasattr(prompt_ids, "shape"):
-        n_prompt = int(prompt_ids.shape[-1])
-    else:
-        n_prompt = len(prompt_ids)
+def _to_id_list(ids: Any) -> list[int]:
+    if ids is None:
+        return []
+    if hasattr(ids, "detach"):
+        ids = ids.detach().cpu()
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return [int(x) for x in ids]
 
-    gen_kwargs = dict(
-        prompt=prompt,
-        max_new_tokens=int(max_new_tokens),
+
+def _abort_inflight(reason: str) -> None:
+    gen = STATE.generator
+    if gen is not None:
+        try:
+            gen.clear_queue()
+        except Exception:
+            pass
+    for req_id in list(_inflight.keys()):
+        _err(reason, req_id)
+    _inflight.clear()
+
+
+def _enqueue_generate(msg: dict[str, Any], prompt: str) -> None:
+    from exllamav3.generator.job import Job
+
+    req_id = msg.get("id")
+    if not STATE.loaded or STATE.generator is None or STATE.tokenizer is None:
+        _err("No model loaded", req_id)
+        return
+
+    sampler = _make_sampler(
+        float(msg.get("temperature", 0.7)),
+        float(msg.get("top_p", 0.9)),
+        int(msg.get("top_k") or 0),
+    )
+    stops = _stop_conditions(msg.get("stop"))
+    input_ids = STATE.tokenizer.encode(prompt, encode_special_tokens=True, add_bos=False)
+    if hasattr(input_ids, "cpu"):
+        input_ids = input_ids.cpu()
+    n_prompt = _count_ids(input_ids)
+
+    kwargs = dict(
+        input_ids=input_ids,
+        max_new_tokens=int(msg.get("max_new_tokens") or 256),
         sampler=sampler,
         stop_conditions=stops or None,
-        encode_special_tokens=True,
         decode_special_tokens=False,
-        add_bos=False,
-        completion_only=True,
+        identifier=req_id,
     )
     try:
-        text = STATE.generator.generate(**gen_kwargs, stop_on_loop=(16, 3))
+        job = Job(**kwargs, stop_on_loop=(16, 3))
     except TypeError:
-        text = STATE.generator.generate(**gen_kwargs)
-    if isinstance(text, list):
-        text = text[0] if text else ""
-    text = _sanitize_completion(str(text))
+        job = Job(**kwargs)
+    STATE.generator.enqueue(job)
+    _inflight[req_id] = {"prompt_tokens": n_prompt, "t0": time.perf_counter(), "job": job}
 
-    # Approximate completion token count via encode
-    try:
-        comp_ids = STATE.tokenizer.encode(text, encode_special_tokens=False)
-        if hasattr(comp_ids, "numel"):
-            n_comp = int(comp_ids.numel())
-        elif hasattr(comp_ids, "shape"):
-            n_comp = int(comp_ids.shape[-1])
-        else:
-            n_comp = len(comp_ids)
-        token_ids = comp_ids.tolist() if hasattr(comp_ids, "tolist") else list(comp_ids)
-        if token_ids and isinstance(token_ids[0], list):
-            token_ids = token_ids[0]
-    except Exception:
-        n_comp = max(1, len(text.split()))
-        token_ids = []
+
+def _cancel_job(target_id: Any) -> bool:
+    meta = _inflight.pop(target_id, None)
+    gen = STATE.generator
+    if meta is None or gen is None:
+        return False
+    job = meta.get("job")
+    if job is not None:
+        try:
+            gen.cancel(job)
+        except Exception:
+            pass
+    return True
+
+
+def _finish_job(result: dict[str, Any]) -> None:
+    req_id = result.get("identifier")
+    meta = _inflight.pop(req_id, None)
+    if meta is None:
+        return
+
+    text = _sanitize_completion(str(result.get("full_completion") or result.get("text") or ""))
+    n_prompt = int(meta.get("prompt_tokens") or 0)
+    n_comp = int(result.get("new_tokens") or 0)
+    token_ids = _to_id_list(result.get("token_ids"))
+    elapsed = time.perf_counter() - float(meta["t0"])
+    time_gen = result.get("time_generate")
+    tps = 0.0
+    if isinstance(time_gen, (int, float)) and time_gen > 0:
+        tps = n_comp / float(time_gen)
+    elif elapsed > 0:
+        tps = n_comp / elapsed
 
     STATE.prompt_tokens += n_prompt
     STATE.generated_tokens += n_comp
     STATE.finished += 1
-    elapsed = time.perf_counter() - t0
-    tps = n_comp / elapsed if elapsed > 0 else 0.0
 
-    return {
-        "text": text,
-        "prompt_tokens": n_prompt,
-        "completion_tokens": n_comp,
-        "token_ids": token_ids,
-        "duration_ms": round(elapsed * 1000, 2),
-        "tokens_per_second": round(tps, 2),
-    }
+    _ok(
+        req_id,
+        text=text,
+        prompt_tokens=n_prompt,
+        completion_tokens=n_comp,
+        token_ids=token_ids,
+        duration_ms=round(elapsed * 1000, 2),
+        tokens_per_second=round(tps, 2),
+    )
 
 
 def handle(msg: dict[str, Any]) -> None:
@@ -367,6 +419,9 @@ def handle(msg: dict[str, Any]) -> None:
             return
 
         if cmd == "metrics":
+            gen = STATE.generator
+            running = int(gen.num_active_jobs()) if gen is not None else 0
+            waiting = int(gen.num_pending_jobs()) if gen is not None else 0
             _ok(
                 req_id,
                 loaded=STATE.loaded,
@@ -377,6 +432,8 @@ def handle(msg: dict[str, Any]) -> None:
                 finished=STATE.finished,
                 load_ts=STATE.load_ts,
                 is_mock=False,
+                jobs_running=running,
+                jobs_waiting=waiting,
             )
             return
 
@@ -386,13 +443,23 @@ def handle(msg: dict[str, Any]) -> None:
                 _err("path required", req_id)
                 return
             max_tok = int(msg.get("max_num_tokens") or msg.get("max_tokens") or 8192)
+            _abort_inflight("cancelled: model reload")
             _load(path, max_tok)
             _ok(req_id, loaded=True, path=STATE.model_path, max_num_tokens=STATE.max_num_tokens)
             return
 
         if cmd == "unload":
+            _abort_inflight("cancelled: unload")
             _unload()
             _ok(req_id, unloaded=True)
+            return
+
+        if cmd == "cancel":
+            target = msg.get("target_id")
+            if target is None:
+                target = req_id
+            cancelled = _cancel_job(target)
+            _ok(req_id, cancelled=cancelled, target_id=target)
             return
 
         if cmd == "tokenize":
@@ -422,15 +489,7 @@ def handle(msg: dict[str, Any]) -> None:
             if prompt is None:
                 _err("prompt required", req_id)
                 return
-            result = _generate(
-                prompt=str(prompt),
-                max_new_tokens=int(msg.get("max_new_tokens") or 256),
-                temperature=float(msg.get("temperature", 0.7)),
-                top_p=float(msg.get("top_p", 0.9)),
-                top_k=int(msg.get("top_k") or 0),
-                stop=msg.get("stop"),
-            )
-            _ok(req_id, **result)
+            _enqueue_generate(msg, str(prompt))
             return
 
         if cmd == "chat":
@@ -459,15 +518,7 @@ def handle(msg: dict[str, Any]) -> None:
                     used = "chatml"
                     prompt = _format_chatml(norm, add_generation_prompt=True)
             _log(f"chat template={used} chars={len(prompt)}")
-            result = _generate(
-                prompt=prompt,
-                max_new_tokens=int(msg.get("max_new_tokens") or 256),
-                temperature=float(msg.get("temperature", 0.7)),
-                top_p=float(msg.get("top_p", 0.9)),
-                top_k=int(msg.get("top_k") or 0),
-                stop=msg.get("stop"),
-            )
-            _ok(req_id, prompt=prompt, **result)
+            _enqueue_generate(msg, prompt)
             return
 
         _err(f"unknown cmd: {cmd}", req_id)
@@ -476,22 +527,81 @@ def handle(msg: dict[str, Any]) -> None:
         _err(str(ex), req_id, type=type(ex).__name__)
 
 
+def _parse_line(line: str) -> dict[str, Any] | None:
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError as ex:
+        _err(f"invalid json: {ex}")
+        return None
+    if not isinstance(msg, dict):
+        _err("message must be a JSON object")
+        return None
+    return msg
+
+
+def _stdin_loop() -> None:
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = _parse_line(line)
+            if msg is not None:
+                _incoming.put(msg)
+    except Exception:
+        _log(traceback.format_exc())
+    finally:
+        _incoming.put(None)
+
+
+def _drain_incoming(block: bool) -> bool:
+    """Dispatch queued commands. Returns False on stdin EOF."""
+    if block:
+        msg = _incoming.get()
+        if msg is None:
+            return False
+        handle(msg)
+
+    while True:
+        try:
+            msg = _incoming.get_nowait()
+        except queue.Empty:
+            return True
+        if msg is None:
+            return False
+        handle(msg)
+
+
+def _pump_iterate() -> None:
+    gen = STATE.generator
+    if gen is None or gen.num_remaining_jobs() == 0:
+        return
+    try:
+        results = gen.iterate()
+    except Exception as ex:
+        _log(traceback.format_exc())
+        _abort_inflight(str(ex))
+        return
+    for result in results:
+        if result.get("eos"):
+            _finish_job(result)
+
+
 def main() -> None:
     _log(f"ready repo={_REPO_ROOT} exl3={_EXL3_ROOT.is_dir()}")
-    _ok(ready=True, protocol="jsonl-v1")
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as ex:
-            _err(f"invalid json: {ex}")
-            continue
-        if not isinstance(msg, dict):
-            _err("message must be a JSON object")
-            continue
-        handle(msg)
+    reader = threading.Thread(target=_stdin_loop, name="exl3-stdin", daemon=True)
+    reader.start()
+    _ok(ready=True, protocol="jsonl-v2", concurrent=True)
+
+    alive = True
+    while alive:
+        gen = STATE.generator
+        busy = gen is not None and gen.num_remaining_jobs() > 0
+        alive = _drain_incoming(block=not busy)
+        if not alive:
+            break
+        if STATE.generator is not None and STATE.generator.num_remaining_jobs() > 0:
+            _pump_iterate()
 
 
 if __name__ == "__main__":

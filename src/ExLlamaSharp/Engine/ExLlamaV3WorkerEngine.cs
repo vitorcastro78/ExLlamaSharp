@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -26,10 +27,15 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
     private readonly SimpleTokenizer _fallbackTokenizer = new();
     private readonly object _gate = new();
     private readonly Dictionary<Guid, CancellationTokenSource> _jobs = new();
+    private readonly Dictionary<Guid, int> _jobWireIds = new();
+    private readonly ConcurrentDictionary<int, TaskCompletionSource<JsonElement>> _pending = new();
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     private Process? _process;
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
+    private CancellationTokenSource? _pumpCts;
+    private Task? _pumpTask;
     private int _nextId = 1;
     private bool _loaded;
     private bool _running;
@@ -268,7 +274,7 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
                     stop = stops,
                 };
 
-            var resp = await SendAsync(payload, cts.Token).ConfigureAwait(false);
+            var resp = await SendAsync(payload, cts.Token, jobId).ConfigureAwait(false);
 
             if (!resp.GetProperty("ok").GetBoolean())
             {
@@ -332,32 +338,44 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
 
     public bool Cancel(Guid jobId)
     {
+        int? wireId = null;
+        var found = false;
         lock (_gate)
         {
             if (_jobs.TryGetValue(jobId, out var cts))
             {
                 cts.Cancel();
-                return true;
+                found = true;
+            }
+
+            if (_jobWireIds.TryGetValue(jobId, out var id))
+            {
+                wireId = id;
             }
         }
 
-        return false;
+        if (wireId is int target)
+        {
+            TryWriteCancel(target);
+        }
+
+        return found;
     }
 
     public EngineMetrics GetMetrics()
     {
-        int waiting;
+        int inFlight;
         lock (_gate)
         {
-            waiting = _jobs.Count;
+            inFlight = _jobs.Count;
         }
 
         return new EngineMetrics
         {
             TotalPromptTokens = Interlocked.Read(ref _promptTokens),
             TotalGeneratedTokens = Interlocked.Read(ref _generatedTokens),
-            NumJobsWaiting = waiting,
-            NumJobsRunning = waiting > 0 ? 1 : 0,
+            NumJobsWaiting = Math.Max(0, inFlight - 1),
+            NumJobsRunning = inFlight,
             NumJobsFinished = Interlocked.Read(ref _finished),
             TokensPerSecond = _lastTps,
             IsMock = false,
@@ -425,6 +443,7 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
         _disposed = true;
         Stop();
         KillWorker();
+        _writeLock.Dispose();
     }
 
     public ValueTask DisposeAsync()
@@ -438,6 +457,11 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
         if (_process is not null && !_process.HasExited)
         {
             return;
+        }
+
+        if (_process is not null)
+        {
+            KillWorker();
         }
 
         if (!TryResolvePython(out var python))
@@ -499,6 +523,131 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
             KillWorker();
             throw new InvalidOperationException($"EXL3 worker handshake failed: {readyLine}");
         }
+
+        _pumpCts = new CancellationTokenSource();
+        _pumpTask = Task.Run(() => PumpStdoutAsync(_pumpCts.Token), CancellationToken.None);
+    }
+
+    private async Task PumpStdoutAsync(CancellationToken cancellationToken)
+    {
+        StreamReader? stdout;
+        lock (_gate)
+        {
+            stdout = _stdout;
+        }
+
+        if (stdout is null)
+        {
+            return;
+        }
+
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                var respLine = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                if (respLine is null)
+                {
+                    break;
+                }
+
+                JsonElement root;
+                try
+                {
+                    using var doc = JsonDocument.Parse(respLine);
+                    root = doc.RootElement.Clone();
+                }
+                catch (JsonException ex)
+                {
+                    _logger.LogWarning(ex, "EXL3 worker sent invalid JSON: {Line}", respLine);
+                    continue;
+                }
+
+                if (!TryReadId(root, out var id) || !_pending.TryRemove(id, out var tcs))
+                {
+                    continue;
+                }
+
+                tcs.TrySetResult(root);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // shutdown
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "EXL3 worker stdout pump stopped");
+        }
+        finally
+        {
+            FailPending(new InvalidOperationException("EXL3 worker closed stdout."));
+        }
+    }
+
+    private static bool TryReadId(JsonElement root, out int id)
+    {
+        id = 0;
+        if (!root.TryGetProperty("id", out var rid))
+        {
+            return false;
+        }
+
+        if (rid.ValueKind == JsonValueKind.Number && rid.TryGetInt32(out id))
+        {
+            return true;
+        }
+
+        return rid.ValueKind == JsonValueKind.String && int.TryParse(rid.GetString(), out id);
+    }
+
+    private void FailPending(Exception ex)
+    {
+        foreach (var kv in _pending)
+        {
+            if (_pending.TryRemove(kv.Key, out var tcs))
+            {
+                tcs.TrySetException(ex);
+            }
+        }
+    }
+
+    private void TryWriteCancel(int targetId)
+    {
+        StreamWriter? stdin;
+        lock (_gate)
+        {
+            stdin = _stdin;
+            if (_process is null || stdin is null || _process.HasExited)
+            {
+                return;
+            }
+        }
+
+        var id = Interlocked.Increment(ref _nextId);
+        var line = $"{{\"cmd\":\"cancel\",\"target_id\":{targetId},\"id\":{id}}}";
+        _ = WriteLineFireAndForgetAsync(stdin, line);
+    }
+
+    private async Task WriteLineFireAndForgetAsync(StreamWriter stdin, string line)
+    {
+        try
+        {
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await stdin.WriteLineAsync(line).ConfigureAwait(false);
+                await stdin.FlushAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Worker cancel write failed");
+        }
     }
 
     private void DrainStderr(Process proc)
@@ -522,7 +671,10 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
         }
     }
 
-    private async Task<JsonElement> SendAsync(object payload, CancellationToken cancellationToken)
+    private async Task<JsonElement> SendAsync(
+        object payload,
+        CancellationToken cancellationToken,
+        Guid? jobId = null)
     {
         await EnsureWorkerAsync(cancellationToken).ConfigureAwait(false);
 
@@ -531,61 +683,96 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
         node["id"] = id;
         var line = node.ToJsonString();
 
-        Process proc;
+        if (jobId is Guid gid)
+        {
+            lock (_gate)
+            {
+                _jobWireIds[gid] = id;
+            }
+        }
+
+        var tcs = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(id, tcs))
+        {
+            throw new InvalidOperationException("Duplicate worker request id.");
+        }
+
         StreamWriter stdin;
-        StreamReader stdout;
         lock (_gate)
         {
-            if (_process is null || _stdin is null || _stdout is null || _process.HasExited)
+            if (_process is null || _stdin is null || _process.HasExited)
             {
+                _pending.TryRemove(id, out _);
                 throw new InvalidOperationException("EXL3 worker is not running.");
             }
 
-            proc = _process;
             stdin = _stdin;
-            stdout = _stdout;
         }
 
-        await stdin.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
-        await stdin.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-        while (true)
+        await using var cancelReg = cancellationToken.Register(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (proc.HasExited)
+            TryWriteCancel(id);
+            tcs.TrySetCanceled(cancellationToken);
+        });
+
+        try
+        {
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                throw new InvalidOperationException($"EXL3 worker exited with code {proc.ExitCode}.");
+                await stdin.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
+                await stdin.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
             }
 
-            var respLine = await stdout.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-            if (respLine is null)
+            return await tcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            _pending.TryRemove(id, out _);
+            throw;
+        }
+        finally
+        {
+            if (jobId is Guid done)
             {
-                throw new InvalidOperationException("EXL3 worker closed stdout.");
-            }
-
-            using var doc = JsonDocument.Parse(respLine);
-            var root = doc.RootElement.Clone();
-            if (root.TryGetProperty("id", out var rid))
-            {
-                if (rid.ValueKind == JsonValueKind.Number && rid.GetInt32() == id)
+                lock (_gate)
                 {
-                    return root;
+                    _jobWireIds.Remove(done);
                 }
-
-                // unrelated / ready echoes — keep waiting
-                continue;
-            }
-
-            // Responses without id (shouldn't happen after handshake) — accept if ok/error present
-            if (root.TryGetProperty("ok", out _))
-            {
-                return root;
             }
         }
     }
 
     private void KillWorker()
     {
+        try
+        {
+            _pumpCts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try
+        {
+            _pumpTask?.Wait(TimeSpan.FromSeconds(1));
+        }
+        catch
+        {
+            // ignore
+        }
+
+        _pumpCts?.Dispose();
+        _pumpCts = null;
+        _pumpTask = null;
+
+        FailPending(new InvalidOperationException("EXL3 worker stopped."));
+
         try
         {
             _stdin?.Dispose();
