@@ -52,7 +52,7 @@ After changing GPU / parallelism / bind address, restart the Windows service so 
 
 ## Backup & restore
 
-- **Manual:** UI or `POST /api/v1/backup` — writes a ZIP under `backups\` (settings, users, keys, tenants, models metadata, moderation, A/B stubs).
+- **Manual:** UI or `POST /api/v1/backup` — writes a ZIP under `backups\` (settings, users, keys, tenants, models metadata, moderation, A/B tests).
 - **Scheduled:** set auto schedule in Settings; `BackupService` background worker runs exports.
 - **Restore:** `POST /api/v1/backup/restore` with the archive path (service must be able to read it). Prefer stopping traffic first.
 

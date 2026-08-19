@@ -11,7 +11,7 @@ Inspired by:
 - **ExLlamaV3** — fast EXL3 inference on NVIDIA
 - **Open WebUI** — browser-based administration
 
-**Current release: 1.1.1** (stable). **Beta: 1.2.0-beta** — continuous batching via the ExLlamaV3 worker (GitHub pre-release; not `latest`). Setup.exe bundles the ExLlamaV3 CUDA `.pyd`, worker deps, Python installer and VC++. PyTorch CUDA is downloaded during install. Admin → Models shows a VRAM fit badge (Fits / Tight / Too large).
+**Current release: 1.2.0.** Setup.exe bundles the ExLlamaV3 CUDA `.pyd`, worker deps, Python installer and VC++. PyTorch CUDA is downloaded during install. Admin → Models shows a VRAM fit badge (Fits / Tight / Too large).
 
 Default after install: **http://127.0.0.1:14563**
 
@@ -80,7 +80,7 @@ Chat uses the tokenizer’s Hugging Face chat template when present (Llama 3 / C
 
 ## Features
 
-This section describes **every product surface** in the current build: installer, tray, Windows service, Admin UI pages, and APIs. Where something is still a stub, that is called out.
+This section describes **every product surface** in the current build: installer, tray, Windows service, Admin UI pages, and APIs. The mock engine and optional native stub DLL are CI paths. OpenAI images / audio / assistants return **501**.
 
 ### Windows installer and service
 
@@ -127,12 +127,12 @@ Use any OpenAI SDK. Point `base_url` at `http://127.0.0.1:14563/v1` and send `Au
 
 | Endpoint | Status |
 |----------|--------|
-| `POST /v1/chat/completions` | **Working** — streaming SSE supported |
+| `POST /v1/chat/completions` | **Working** — streaming SSE; `tools`, `response_format.json_schema`, `image_url` (vision), `n`, `logit_bias`, `logprobs` |
 | `POST /v1/completions` | **Working** |
 | `GET /v1/models`, `GET /v1/models/{id}` | **Working** |
 | `POST /v1/tokenize`, `POST /v1/detokenize` | **Working** |
 | `GET /v1/metrics` | **Working** (JSON) |
-| `POST /v1/embeddings` | **Stub** — deterministic vectors for client wiring only |
+| `POST /v1/embeddings` | **Working** — ONNX MiniLM (dim 384) when `tools/embeddings/model.onnx` is present; otherwise a deterministic hash vector of the same size |
 | Other OpenAI routes (images, audio, …) | **501** OpenAI-shaped error |
 
 Auth: API keys with scopes (`chat`, `completions`, `embeddings`, `admin`). Per-key RPM/TPM limits return **429**.
@@ -195,10 +195,10 @@ Lists users who can manage the server (username, role, tenant, last active). Cre
 #### Advanced (sidebar toggle)
 
 **Adapters (`/adapters`)**  
-Table of registered LoRA adapters (name, path, rank, alpha). **Metadata only** — applying a LoRA at inference time is not shipped yet.
+Register a PEFT folder, set **Active**, and the ExLlamaV3 worker loads it with `LoRA.from_directory` on the next generate.
 
 **Metrics (`/dashboard/metrics`)**  
-Live tokens/sec and job counts. Chart placeholders for TPS / latency. **A/B** tab is UI scaffolding only.
+Live tokens/sec, waiting/running jobs, p50/p95 latency sparklines. **A/B** tab creates tests; `/v1` routes to model A or B when `model` is the test name or id.
 
 **Logs (`/logs`)**  
 Live in-memory tail (start/stop), min level, text filter, plus refresh of persisted audit rows.
@@ -207,7 +207,7 @@ Live in-memory tail (start/stop), min level, text filter, plus refresh of persis
 Runs `/health` and `/ready`. Component cards (database, engine, inference, disk, …) and a short list of common fixes (no model loaded, missing `nvidia-smi`, port in use, API 401).
 
 **Tenants (`/admin/tenants`)**  
-Create/list tenants in SQLite (id, name, subdomain). HTTP `/api/v1/tenants` remains a stub; isolation at the request layer is not complete.
+Create/list tenants (id, name, subdomain) with user/key/model quotas. Turn on **Multi-tenancy** in Settings. Isolation: the API-key tenant must match `X-Tenant-ID`, `/t/{id}/…`, or the subdomain (admins may cross). Conversations, adapters, keys and users are tenant-scoped.
 
 #### System
 
@@ -218,8 +218,8 @@ Persisted server settings:
 |-----|----------|
 | Network | Bind address, port, CORS, TLS cert path |
 | Performance | Max sequences, chunk size, batched tokens, GPU memory util, request timeout |
-| Multi-GPU | `CUDA_VISIBLE_DEVICES`, parallelism mode (UI only today) |
-| Speculative | Enable + draft K (UI only today) |
+| Multi-GPU | `CUDA_VISIBLE_DEVICES`; tensor parallel on the ExLlamaV3 worker when two or more devices are listed |
+| Speculative | Enable + draft model / K (n-gram or draft model on the worker). Cannot combine with `image_url` |
 | Startup | Load last model on startup, models path |
 | Hugging Face | Optional `hf_…` token (also reads `HF_TOKEN`) |
 | Backup | Auto backup schedule (disabled / daily / weekly) |

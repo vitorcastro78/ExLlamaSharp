@@ -8,7 +8,7 @@ namespace ExLlamaSharp.Server.Services;
 
 /// <summary>
 /// LoRA adapter registry against <see cref="AppDbContext"/>.
-/// Upload currently records metadata + saves bytes under ProgramData adapters folder (stub load path).
+/// Registry of PEFT adapters. Active paths are passed to the ExLlamaV3 worker on generate.
 /// </summary>
 public sealed class LoraAdapterService
 {

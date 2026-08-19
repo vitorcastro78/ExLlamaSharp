@@ -61,7 +61,7 @@ C ABI (`exllamasharp.h`) is the stability boundary — .NET uses source-generate
 5. Native scheduler batches; tokens stream back as SSE chunks if requested.
 6. Audit / webhooks / metrics updated asynchronously.
 
-## Multi-GPU & advanced (stubs → native)
+## Multi-GPU & advanced
 
 Server-side helpers prepare config for the engine:
 
