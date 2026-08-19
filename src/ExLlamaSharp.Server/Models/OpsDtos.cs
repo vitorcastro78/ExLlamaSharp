@@ -177,6 +177,9 @@ public sealed class ModerationRuleDto
 
     [JsonPropertyName("created_at")]
     public DateTime CreatedAt { get; init; }
+
+    [JsonPropertyName("tenant_id")]
+    public string TenantId { get; init; } = "default";
 }
 
 public sealed class StubListResponse

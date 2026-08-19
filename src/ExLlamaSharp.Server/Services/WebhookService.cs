@@ -81,6 +81,21 @@ public sealed class WebhookService
         return false;
     }
 
+    public void FireAndForget(string eventName, object payload)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await SendAsync(eventName, payload).ConfigureAwait(false);
+            }
+            catch
+            {
+                // best-effort
+            }
+        });
+    }
+
     internal static string ComputeHmacSha256(string secret, string body)
     {
         var key = Encoding.UTF8.GetBytes(secret);

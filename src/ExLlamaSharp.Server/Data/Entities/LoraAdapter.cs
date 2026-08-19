@@ -11,6 +11,7 @@ public sealed class LoraAdapter
     /// <summary>JSON array of target module names.</summary>
     public string? TargetModules { get; set; }
     public string TenantId { get; set; } = "default";
+    public bool Active { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
     public ModelRecord? BaseModel { get; set; }

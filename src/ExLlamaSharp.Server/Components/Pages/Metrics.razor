@@ -21,32 +21,47 @@
         <div class="card"><div class="card-body"><div class="stat-label">Tokens/sec</div><div class="stat-value">@_tps.ToString("0.0")</div></div></div>
         <div class="card"><div class="card-body"><div class="stat-label">Waiting</div><div class="stat-value">@_wait</div></div></div>
         <div class="card"><div class="card-body"><div class="stat-label">Running</div><div class="stat-value">@_run</div></div></div>
+        <div class="card"><div class="card-body"><div class="stat-label">p50 / p95</div><div class="stat-value" style="font-size:1.2rem">@_p50.ToString("0") / @_p95.ToString("0") ms</div></div></div>
     </div>
     <div class="card mb-3">
         <div class="card-body">
-            <h5 class="card-title">Tokens / second (placeholder)</h5>
-            <div class="chart-placeholder">Chart: TPS over time</div>
+            <h5 class="card-title">Tokens / second</h5>
+            @((MarkupString)SparkSvg(_tpsSeries, "#3b82f6"))
         </div>
     </div>
     <div class="card">
         <div class="card-body">
-            <h5 class="card-title">Latency (placeholder)</h5>
-            <div class="chart-placeholder">Chart: p50 / p95 latency</div>
+            <h5 class="card-title">Latency (ms)</h5>
+            @((MarkupString)SparkSvg(_latSeries, "#10b981"))
         </div>
     </div>
 }
 else
 {
+    <div class="card mb-3">
+        <div class="card-body">
+            <div class="form-grid">
+                <div><label class="form-label">Name</label><input class="form-control" @bind="_abName" /></div>
+                <div><label class="form-label">Model A id</label><input class="form-control" @bind="_abA" /></div>
+                <div><label class="form-label">Model B id</label><input class="form-control" @bind="_abB" /></div>
+                <div class="d-flex align-items-end"><button class="btn btn-primary" @onclick="CreateAb">Create</button></div>
+            </div>
+            @if (!string.IsNullOrEmpty(_abMsg))
+            {
+                <p class="small mt-2">@_abMsg</p>
+            }
+        </div>
+    </div>
     <div class="card">
         <div class="card-body p-0">
             <table class="table-clean">
                 <thead>
-                    <tr><th>Name</th><th>Model A</th><th>Model B</th><th>Split</th><th>Active</th></tr>
+                    <tr><th>Name</th><th>Model A</th><th>Model B</th><th>Split</th><th>Active</th><th></th></tr>
                 </thead>
                 <tbody>
                     @if (_tests.Count == 0)
                     {
-                        <tr><td colspan="5" class="text-muted">No A/B tests configured.</td></tr>
+                        <tr><td colspan="6" class="text-muted">No A/B tests configured.</td></tr>
                     }
                     @foreach (var t in _tests)
                     {
@@ -56,6 +71,10 @@ else
                             <td><code>@t.ModelBId.ToString()[..8]</code></td>
                             <td>@((t.SplitRatio * 100).ToString("0"))% A</td>
                             <td>@(t.Active ? "yes" : "no")</td>
+                            <td>
+                                <button class="btn btn-sm btn-outline-secondary" @onclick="() => Vote(t.Id, true)">Vote A</button>
+                                <button class="btn btn-sm btn-outline-secondary" @onclick="() => Vote(t.Id, false)">Vote B</button>
+                            </td>
                         </tr>
                     }
                 </tbody>
@@ -69,7 +88,15 @@ else
     private double _tps;
     private int _wait;
     private int _run;
+    private double _p50;
+    private double _p95;
+    private List<double> _tpsSeries = [];
+    private List<double> _latSeries = [];
     private List<AbTest> _tests = [];
+    private string _abName = "";
+    private string _abA = "";
+    private string _abB = "";
+    private string? _abMsg;
 
     protected override async Task OnInitializedAsync()
     {
@@ -87,11 +114,80 @@ else
 
         try
         {
-            _tests = await Db.AbTests.AsNoTracking().OrderByDescending(t => t.Id).Take(50).ToListAsync();
+            var logs = await Db.AuditLogs.AsNoTracking()
+                .Where(a => a.Endpoint.Contains("/v1/"))
+                .OrderByDescending(a => a.Timestamp)
+                .Take(80)
+                .ToListAsync();
+            logs.Reverse();
+            _latSeries = logs.Select(a => (double)a.DurationMs).ToList();
+            _tpsSeries = logs.Select(a =>
+            {
+                if (a.DurationMs <= 0) return 0d;
+                return a.CompletionTokens * 1000.0 / a.DurationMs;
+            }).ToList();
+            if (_latSeries.Count > 0)
+            {
+                var sorted = _latSeries.OrderBy(x => x).ToList();
+                _p50 = sorted[sorted.Count / 2];
+                _p95 = sorted[(int)Math.Clamp(sorted.Count * 0.95, 0, sorted.Count - 1)];
+            }
+        }
+        catch { }
+
+        await ReloadAb();
+    }
+
+    private async Task ReloadAb()
+    {
+        try
+        {
+            _tests = await Db.AbTests.AsNoTracking().OrderByDescending(t => t.CreatedAt).Take(50).ToListAsync();
         }
         catch
         {
             _tests = [];
         }
+    }
+
+    private async Task CreateAb()
+    {
+        _abMsg = null;
+        if (!Guid.TryParse(_abA, out var a) || !Guid.TryParse(_abB, out var b) || string.IsNullOrWhiteSpace(_abName))
+        {
+            _abMsg = "Name and two model GUIDs required.";
+            return;
+        }
+
+        Db.AbTests.Add(new AbTest { Name = _abName.Trim(), ModelAId = a, ModelBId = b, SplitRatio = 0.5, Active = true });
+        await Db.SaveChangesAsync();
+        _abName = _abA = _abB = "";
+        await ReloadAb();
+    }
+
+    private async Task Vote(Guid id, bool voteA)
+    {
+        var test = await Db.AbTests.FirstOrDefaultAsync(t => t.Id == id);
+        if (test is null) return;
+        test.SplitRatio = voteA
+            ? Math.Clamp(test.SplitRatio + 0.02, 0.05, 0.95)
+            : Math.Clamp(test.SplitRatio - 0.02, 0.05, 0.95);
+        await Db.SaveChangesAsync();
+        await ReloadAb();
+    }
+
+    private static string SparkSvg(List<double> values, string color)
+    {
+        const int w = 640;
+        const int h = 80;
+        if (values.Count == 0)
+        {
+            return $"<svg width=\"{w}\" height=\"{h}\" class=\"chart-placeholder\"><text x=\"12\" y=\"40\" fill=\"#888\">No audit samples yet</text></svg>";
+        }
+
+        var max = Math.Max(1, values.Max());
+        var step = values.Count == 1 ? w : (double)w / (values.Count - 1);
+        var pts = string.Join(" ", values.Select((v, i) => $"{i * step:0.##},{h - (v / max * (h - 8)):0.##}"));
+        return $"<svg viewBox=\"0 0 {w} {h}\" width=\"100%\" height=\"{h}\"><polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"2\" points=\"{pts}\"/></svg>";
     }
 }

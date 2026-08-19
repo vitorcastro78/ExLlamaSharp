@@ -1,28 +1,28 @@
-﻿# ExLlamaSharp - Guia Rápido de Instalação
+﻿# ExLlamaSharp — Quick Install Guide
 
-**Para usuários finais**
+**For end users**
 
 ---
 
-## Instalação rápida
+## Quick installation
 
 ### 1. Download
-Baixe `ExLlamaSharp-Setup-win-x64.zip` (ou do share interno da TI).
+Download `ExLlamaSharp-Setup-win-x64.zip` (or from your IT internal share).
 
-### 2. Instalar
-1. Extraia o ZIP
-2. Clique direito em **Install.ps1** → Executar com PowerShell (Admin)  
-   ou **Install.bat** → Executar como administrador
-3. Aguarde o download do PyTorch (~2–3 GB, 5–10 min)
-4. Abra **http://localhost:14563**
+### 2. Install
+1. Extract the ZIP
+2. Right-click **Install.ps1** → Run with PowerShell (Admin)  
+   or **Install.bat** → Run as administrator
+3. Wait for PyTorch download (~2–3 GB, 5–10 min)
+4. Open **http://localhost:14563**
 
-### 3. Verificar
-- Ícone na bandeja do sistema
-- Login padrão: `admin` / `changeme` (**altere na primeira vez**)
+### 3. Verify
+- System tray icon appears
+- Default login: `admin` / `changeme` (**change it on first use**)
 
 ---
 
-## Tudo OK?
+## All good?
 
 ```powershell
 Get-Service -Name "ExLlamaSharp"
@@ -31,12 +31,12 @@ Invoke-WebRequest http://localhost:14563/health
 
 ---
 
-## Problemas?
+## Issues?
 
-### Serviço não inicia
-1. Porta 14563 livre?
+### Service won't start
+1. Is port 14563 free?
 2. Logs: `C:\ProgramData\ExLlamaSharp\logs\`
-3. `Cleanup-BrokenInstall.ps1` como Admin, depois reinstale
+3. Run `Cleanup-BrokenInstall.ps1` as Admin, then reinstall
 
 ### PyTorch / GPU
 ```powershell
@@ -44,7 +44,7 @@ cd "C:\Program Files\ExLlamaSharp"
 .\Setup-Exl3Python.bat
 ```
 
-### Desinstalar
-Execute `Uninstall.bat` como Administrador.
+### Uninstall
+Run `Uninstall.bat` as Administrator.
 
-Mais detalhes: [INSTALL.md](INSTALL.md)
+More details: [INSTALL.md](INSTALL.md)

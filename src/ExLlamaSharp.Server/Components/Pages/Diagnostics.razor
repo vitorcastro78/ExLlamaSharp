@@ -1,5 +1,8 @@
 @page "/diagnostics"
 @inject HealthService Health
+@inject IHttpClientFactory HttpClientFactory
+@inject NavigationManager Nav
+@inject IJSRuntime Js
 
 <PageTitle>Diagnostics — ExLlamaSharp</PageTitle>
 
@@ -50,6 +53,11 @@
             <li><strong>Port in use</strong> — change bind port under <a href="/settings">Settings → Network</a>.</li>
             <li><strong>API 401</strong> — create a key on <a href="/keys">API Keys</a>.</li>
         </ul>
+        <button class="btn btn-outline-primary mt-3" disabled="@_busy" @onclick="DownloadBundle">Download support bundle</button>
+        @if (!string.IsNullOrEmpty(_bundleMsg))
+        {
+            <p class="small text-muted mt-2">@_bundleMsg</p>
+        }
     </div>
 </div>
 
@@ -57,6 +65,38 @@
     private HealthReport? _report;
     private string? _readyMsg;
     private bool _busy;
+    private string? _bundleMsg;
+
+    private async Task DownloadBundle()
+    {
+        _busy = true;
+        _bundleMsg = null;
+        try
+        {
+            var client = HttpClientFactory.CreateClient("local-api");
+            client.BaseAddress ??= new Uri(Nav.BaseUri);
+            var resp = await client.GetAsync("api/v1/support-bundle");
+            if (!resp.IsSuccessStatusCode)
+            {
+                _bundleMsg = $"Download failed: {(int)resp.StatusCode}";
+                return;
+            }
+
+            var bytes = await resp.Content.ReadAsByteArrayAsync();
+            var b64 = Convert.ToBase64String(bytes);
+            await Js.InvokeVoidAsync("eval",
+                $"const a=document.createElement('a');a.href='data:application/zip;base64,{b64}';a.download='exllamasharp-support.zip';a.click();");
+            _bundleMsg = "Support bundle downloaded.";
+        }
+        catch (Exception ex)
+        {
+            _bundleMsg = ex.Message;
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
 
     private async Task RunHealth()
     {

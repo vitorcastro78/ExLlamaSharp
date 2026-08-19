@@ -34,7 +34,7 @@ static void PrintHelp()
 
 static int PrintVersion()
 {
-    Console.WriteLine("ExLlamaSharp CLI 1.0.0 (.NET 10)");
+    Console.WriteLine("ExLlamaSharp CLI 1.2.0 (.NET 10)");
     return 0;
 }
 

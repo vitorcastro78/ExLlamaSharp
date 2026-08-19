@@ -9,7 +9,7 @@ using Microsoft.Extensions.Logging;
 namespace ExLlamaSharp.Server.Services;
 
 /// <summary>
-/// Pull/quantize/import job queue. Progress simulation stub; SignalR broadcast wired later.
+/// Pull/quantize/import job queue with real progress tracking and SignalR broadcast.
 /// </summary>
 public sealed class ModelJobsService
 {
@@ -19,6 +19,9 @@ public sealed class ModelJobsService
     private readonly SettingsService _settings;
     private readonly IConfiguration _config;
     private readonly HuggingFaceCatalogService _hf;
+    private readonly WebhookService _webhooks;
+    private readonly GpuWorkLock _gpuLock;
+    private readonly EngineHostService _engine;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _running = new();
     private readonly ConcurrentDictionary<Guid, PullJobMeta> _meta = new();
 
@@ -28,7 +31,10 @@ public sealed class ModelJobsService
         PythonModelTools python,
         SettingsService settings,
         IConfiguration config,
-        HuggingFaceCatalogService hf)
+        HuggingFaceCatalogService hf,
+        WebhookService webhooks,
+        GpuWorkLock gpuLock,
+        EngineHostService engine)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
@@ -36,6 +42,9 @@ public sealed class ModelJobsService
         _settings = settings;
         _config = config;
         _hf = hf;
+        _webhooks = webhooks;
+        _gpuLock = gpuLock;
+        _engine = engine;
     }
 
     public async Task<ModelJob> EnqueuePullAsync(string repoId, string? branch = null, bool quantize = false, CancellationToken cancellationToken = default)
@@ -89,7 +98,7 @@ public sealed class ModelJobsService
             string stderr;
             try
             {
-                (code, stdout, stderr) = await _python.RunStubAsync(psi, ct).ConfigureAwait(false);
+                (code, stdout, stderr) = await _python.RunProcessAsync(psi, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -111,9 +120,21 @@ public sealed class ModelJobsService
                     "This repo likely stores quants on branches like 4.00bpw.");
             }
 
+            var isExl3 = ExLlamaSharp.Engine.ExLlamaV3WorkerEngine.LooksLikeExl3Directory(dest);
             await using var scope = _scopeFactory.CreateAsyncScope();
             var inventory = scope.ServiceProvider.GetRequiredService<ModelInventoryService>();
-            await inventory.EnsureRecordAsync(dest, folder, ct).ConfigureAwait(false);
+            if (quantize && !isExl3)
+            {
+                var bits = 4.0;
+                var outDir = dest + "-exl3";
+                await ConvertDirectoryAsync(dest, outDir, bits, job.JobId, ct).ConfigureAwait(false);
+                await inventory.EnsureRecordAsync(outDir, folder + "-exl3", ct).ConfigureAwait(false);
+            }
+            else
+            {
+                await inventory.EnsureRecordAsync(dest, folder, ct).ConfigureAwait(false);
+            }
+
             _logger.LogInformation("Pull completed for {Repo}: {Out}", repoId, stdout.Trim());
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -122,8 +143,15 @@ public sealed class ModelJobsService
     {
         return await CreateAndRunAsync("quantize", modelId, async (job, ct) =>
         {
-            await SimulateProgressAsync(job.JobId, ct).ConfigureAwait(false);
-            _logger.LogInformation("Stub quantize completed for model {ModelId} at {Bits} bpw", modelId, bits);
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var model = await db.Models.AsNoTracking().FirstOrDefaultAsync(m => m.Id == modelId, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Model {modelId} not found.");
+            var outDir = model.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + "-exl3";
+            await ConvertDirectoryAsync(model.Path, outDir, bits, job.JobId, ct).ConfigureAwait(false);
+            var inventory = scope.ServiceProvider.GetRequiredService<ModelInventoryService>();
+            await inventory.EnsureRecordAsync(outDir, (model.Alias ?? Path.GetFileName(model.Path)) + "-exl3", ct)
+                .ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -132,9 +160,53 @@ public sealed class ModelJobsService
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         return await CreateAndRunAsync("import", null, async (job, ct) =>
         {
-            await SimulateProgressAsync(job.JobId, ct).ConfigureAwait(false);
-            _logger.LogInformation("Stub import completed for {Path}", sourcePath);
+            if (!Directory.Exists(sourcePath))
+            {
+                throw new InvalidOperationException($"Path not found: {sourcePath}");
+            }
+
+            if (!ExLlamaSharp.Engine.ExLlamaV3WorkerEngine.LooksLikeExl3Directory(sourcePath))
+            {
+                throw new InvalidOperationException(
+                    "Folder is not a valid EXL3 model (need config.json, *.safetensors, tokenizer).");
+            }
+
+            await UpdateStatusAsync(job.JobId, "running", 50, null, sourcePath).ConfigureAwait(false);
+            await using var scope = _scopeFactory.CreateAsyncScope();
+            var inventory = scope.ServiceProvider.GetRequiredService<ModelInventoryService>();
+            await inventory.EnsureRecordAsync(sourcePath, Path.GetFileName(sourcePath.TrimEnd(Path.DirectorySeparatorChar)), ct)
+                .ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ConvertDirectoryAsync(
+        string inputPath,
+        string outputPath,
+        double bits,
+        Guid jobId,
+        CancellationToken ct)
+    {
+        if (_engine.IsLoaded && !_engine.Engine.IsMock)
+        {
+            throw new InvalidOperationException(
+                "Unload the GPU model before quantizing. Convert needs exclusive VRAM.");
+        }
+
+        using var gpu = await _gpuLock.AcquireAsync(ct).ConfigureAwait(false);
+        Directory.CreateDirectory(outputPath);
+        var psi = _python.CreateConvertStartInfo(inputPath, outputPath, QuantizationMode.EXL3, bits);
+        await UpdateStatusAsync(jobId, "running", 8, null, $"convert {bits} bpw").ConfigureAwait(false);
+        var (code, stdout, stderr) = await _python.RunProcessAsync(psi, ct).ConfigureAwait(false);
+        if (code != 0)
+        {
+            var err = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+            throw new InvalidOperationException(err.Length > 800 ? err[^800..] : err);
+        }
+
+        if (!ExLlamaSharp.Engine.ExLlamaV3WorkerEngine.LooksLikeExl3Directory(outputPath))
+        {
+            throw new InvalidOperationException("Convert finished but output is not a valid EXL3 folder.");
+        }
     }
 
     public async Task<ModelJob?> GetAsync(Guid jobId, CancellationToken cancellationToken = default)
@@ -234,16 +306,19 @@ public sealed class ModelJobsService
                     }
 
                     await UpdateStatusAsync(job.JobId, "completed", 100, 0, done is null ? null : FormatPullDetail(done, done: true)).ConfigureAwait(false);
+                    _webhooks.FireAndForget("job.completed", new { job_id = job.JobId, type = job.Type });
                 }
             }
             catch (OperationCanceledException)
             {
                 await UpdateStatusAsync(job.JobId, "cancelled", null, null, null).ConfigureAwait(false);
+                _webhooks.FireAndForget("job.cancelled", new { job_id = job.JobId, type = job.Type });
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Model job {JobId} failed", job.JobId);
                 await UpdateStatusAsync(job.JobId, "failed", null, null, ex.Message).ConfigureAwait(false);
+                _webhooks.FireAndForget("job.failed", new { job_id = job.JobId, type = job.Type, error = ex.Message });
             }
             finally
             {
@@ -326,17 +401,6 @@ public sealed class ModelJobsService
         }
 
         return bytes;
-    }
-
-    private async Task SimulateProgressAsync(Guid jobId, CancellationToken cancellationToken)
-    {
-        for (var pct = 10; pct <= 90; pct += 10)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var eta = (100 - pct) / 10 * 2;
-            await UpdateStatusAsync(jobId, "running", pct, eta, null).ConfigureAwait(false);
-            await Task.Delay(TimeSpan.FromMilliseconds(200), cancellationToken).ConfigureAwait(false);
-        }
     }
 
     private async Task UpdateStatusAsync(Guid jobId, string status, double? progress, int? eta, string? error)

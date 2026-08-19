@@ -41,6 +41,27 @@ public sealed class CompletionRequestDto
     [JsonPropertyName("user")]
     public string? User { get; set; }
 
+    [JsonPropertyName("min_p")]
+    public float? MinP { get; set; }
+
+    [JsonPropertyName("presence_penalty")]
+    public float? PresencePenalty { get; set; }
+
+    [JsonPropertyName("frequency_penalty")]
+    public float? FrequencyPenalty { get; set; }
+
+    [JsonPropertyName("seed")]
+    public long? Seed { get; set; }
+
+    [JsonPropertyName("logit_bias")]
+    public Dictionary<string, float>? LogitBias { get; set; }
+
+    [JsonPropertyName("logprobs")]
+    public bool? Logprobs { get; set; }
+
+    [JsonPropertyName("top_logprobs")]
+    public int? TopLogprobs { get; set; }
+
     public string GetPromptText()
     {
         if (Prompt is null || Prompt.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)

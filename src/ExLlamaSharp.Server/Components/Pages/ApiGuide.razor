@@ -1,7 +1,7 @@
 @page "/api"
 @inject SettingsService Settings
 
-<PageTitle>API Guide ó ExLlamaSharp</PageTitle>
+<PageTitle>API Guide ù ExLlamaSharp</PageTitle>
 
 <div class="page-header">
     <h1>API guide</h1>
@@ -57,11 +57,17 @@ curl -N "{BASE}/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -d "{\"model\":\"default\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}"
 """),
-        ("Embeddings", """
+        ("Embeddings (ONNX MiniLM, dim 384; hash fallback in mock)", """
 curl "{BASE}/v1/embeddings" \
   -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d "{\"model\":\"default\",\"input\":\"hello world\"}"
+"""),
+        ("Tools / JSON schema", """
+curl "{BASE}/v1/chat/completions" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"model\":\"default\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"type\":\"object\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Return json\"}]}"
 """),
         ("Health", """
 curl "{BASE}/health"

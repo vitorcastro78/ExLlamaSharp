@@ -13,6 +13,7 @@ public static class EndpointExtensions
     public static IApplicationBuilder UseExLlamaSharpApi(this IApplicationBuilder app)
     {
         app.UseMiddleware<ApiKeyAuthMiddleware>();
+        app.UseMiddleware<TenantMiddleware>();
         app.UseMiddleware<RateLimitMiddleware>();
         return app;
     }

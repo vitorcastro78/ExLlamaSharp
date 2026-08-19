@@ -15,6 +15,7 @@ public sealed class SpeculativeDecodingOptions
     public bool Enabled { get; init; }
     public Guid? DraftModelId { get; init; }
     public int DraftK { get; init; } = DefaultDraftK;
+    public int NgramMatchMin { get; init; }
 
     public static SpeculativeDecodingOptions FromSettings(AppSettings settings)
     {
@@ -24,6 +25,7 @@ public sealed class SpeculativeDecodingOptions
             Enabled = settings.SpeculativeEnabled,
             DraftModelId = settings.DraftModelId,
             DraftK = ClampDraftK(settings.DraftK),
+            NgramMatchMin = Math.Max(0, settings.SpeculativeNgramMin),
         };
     }
 
@@ -65,7 +67,13 @@ public sealed class SpeculativeDecodingOptions
 
         if (DraftModelId is null || DraftModelId == Guid.Empty)
         {
-            throw new InvalidOperationException("Speculative decoding is enabled but DraftModelId is not set.");
+            if (NgramMatchMin <= 0)
+            {
+                throw new InvalidOperationException(
+                    "Speculative decoding is enabled but neither DraftModelId nor n-gram min is set.");
+            }
+
+            return;
         }
 
         if (DraftK is < MinDraftK or > MaxDraftK)

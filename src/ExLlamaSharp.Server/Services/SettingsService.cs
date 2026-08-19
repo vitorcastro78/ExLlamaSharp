@@ -80,6 +80,8 @@ public sealed class SettingsService
         Port = s.Port,
         Cors = s.Cors,
         TlsCertPath = s.TlsCertPath,
+        TlsKeyPath = s.TlsKeyPath,
+        TlsCertPassword = s.TlsCertPassword,
         MaxNumSeqs = s.MaxNumSeqs,
         MaxChunkSize = s.MaxChunkSize,
         MaxBatchedTokens = s.MaxBatchedTokens,
@@ -98,6 +100,7 @@ public sealed class SettingsService
         SpeculativeEnabled = s.SpeculativeEnabled,
         DraftModelId = s.DraftModelId,
         DraftK = s.DraftK,
+        SpeculativeNgramMin = s.SpeculativeNgramMin,
         ModelsPath = s.ModelsPath,
     };
 }

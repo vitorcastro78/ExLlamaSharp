@@ -22,4 +22,16 @@ public sealed class WorkerEngineOptions
 
     /// <summary>Override Python executable.</summary>
     public string? PythonPath { get; init; }
+
+    public bool TensorParallel { get; init; }
+
+    public string? CudaVisibleDevices { get; init; }
+
+    public double GpuMemoryUtilization { get; init; } = 0.90;
+
+    public string? DraftModelPath { get; init; }
+
+    public int NumDraftTokens { get; init; }
+
+    public int NgramMatchMin { get; init; }
 }

@@ -102,8 +102,67 @@ public sealed class LoraAdapterService
         db.LoraAdapters.Add(entity);
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        _logger.LogInformation("LoRA adapter stub registered {Id} → {Path}", entity.Id, entity.Path);
+        _logger.LogInformation("LoRA adapter registered {Id} → {Path}", entity.Id, entity.Path);
         return entity;
+    }
+
+    public async Task<LoraAdapter> RegisterAsync(
+        Guid baseModelId,
+        string name,
+        string path,
+        string tenantId = "default",
+        int rank = 16,
+        double alpha = 32,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var entity = new LoraAdapter
+        {
+            Id = Guid.NewGuid(),
+            BaseModelId = baseModelId,
+            Name = name.Trim(),
+            Path = path.Trim(),
+            Rank = rank,
+            Alpha = alpha,
+            TenantId = string.IsNullOrWhiteSpace(tenantId) ? "default" : tenantId,
+            Active = true,
+            CreatedAt = DateTime.UtcNow,
+        };
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        db.LoraAdapters.Add(entity);
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        _logger.LogInformation("LoRA adapter registered {Id} → {Path}", entity.Id, entity.Path);
+        return entity;
+    }
+
+    public async Task<bool> SetActiveAsync(Guid id, bool active, CancellationToken cancellationToken = default)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var entity = await db.LoraAdapters.FirstOrDefaultAsync(a => a.Id == id, cancellationToken).ConfigureAwait(false);
+        if (entity is null)
+        {
+            return false;
+        }
+
+        entity.Active = active;
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<IReadOnlyList<string>> GetActivePathsAsync(string? tenantId, CancellationToken cancellationToken = default)
+    {
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var query = db.LoraAdapters.AsNoTracking().Where(a => a.Active);
+        if (!string.IsNullOrWhiteSpace(tenantId))
+        {
+            query = query.Where(a => a.TenantId == tenantId);
+        }
+
+        return await query.Select(a => a.Path).ToListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<bool> DeleteAsync(Guid id, CancellationToken cancellationToken = default)

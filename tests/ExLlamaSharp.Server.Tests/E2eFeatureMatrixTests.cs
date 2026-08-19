@@ -294,16 +294,49 @@ public sealed class E2eFeatureMatrixTests
     }
 
     [Fact]
-    public async Task E_Stubs_contract()
+    public async Task E_Admin_features_contract()
     {
-        foreach (var path in new[] { "/api/v1/ab", "/api/v1/tenants", "/api/v1/adapters" })
+        foreach (var path in new[] { "/api/v1/ab", "/api/v1/tenants", "/api/v1/adapters", "/api/v1/conversations" })
         {
             var resp = await _admin.GetAsync(path);
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             var body = await resp.Content.ReadAsStringAsync();
-            Assert.Contains("stub", body, StringComparison.OrdinalIgnoreCase);
-            Note("E" + path, "pass", "stub contract");
+            Assert.Contains("data", body, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("stub", body, StringComparison.OrdinalIgnoreCase);
+            Note("E" + path, "pass", "real list");
         }
+
+        var tenant = await _admin.PostAsJsonAsync("/api/v1/tenants", new { id = "e2e", name = "E2E tenant" });
+        Assert.True(tenant.IsSuccessStatusCode, await tenant.Content.ReadAsStringAsync());
+
+        var bundle = await _admin.GetAsync("/api/v1/support-bundle");
+        Assert.Equal(HttpStatusCode.OK, bundle.StatusCode);
+        Assert.Equal("application/zip", bundle.Content.Headers.ContentType?.MediaType);
+        Note("E.support_bundle", "pass", "zip");
+
+        var tools = await _admin.PostAsJsonAsync("/v1/chat/completions", new
+        {
+            model = "mock",
+            messages = new[] { new { role = "user", content = "call a tool" } },
+            max_tokens = 8,
+            tools = new[]
+            {
+                new { type = "function", function = new { name = "lookup", parameters = new { type = "object" } } },
+            },
+        });
+        Assert.Equal(HttpStatusCode.OK, tools.StatusCode);
+        Note("E.tools_mock", "pass", "accepted");
+
+        var conv = await _admin.PostAsJsonAsync("/v1/chat/completions", new
+        {
+            model = "mock",
+            messages = new[] { new { role = "user", content = "remember me" } },
+            max_tokens = 8,
+        });
+        Assert.Equal(HttpStatusCode.OK, conv.StatusCode);
+        var convBody = await conv.Content.ReadAsStringAsync();
+        Assert.Contains("conversation_id", convBody, StringComparison.OrdinalIgnoreCase);
+        Note("E.conversation", "pass", "id returned");
     }
 
     [Fact]

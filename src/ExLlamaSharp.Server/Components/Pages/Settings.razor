@@ -30,6 +30,8 @@ else
                     <div><label class="form-label">Port</label><input type="number" class="form-control" @bind="_s.Port" /></div>
                     <div><label class="form-label">CORS</label><input class="form-control" @bind="_s.Cors" /></div>
                     <div><label class="form-label">TLS cert path</label><input class="form-control" @bind="_s.TlsCertPath" /></div>
+                    <div><label class="form-label">TLS key path (PEM)</label><input class="form-control" @bind="_s.TlsKeyPath" /></div>
+                    <div><label class="form-label">TLS cert password (PFX)</label><input class="form-control" type="password" @bind="_s.TlsCertPassword" /></div>
                 </div>
             }
             else if (Tab == "Performance")
@@ -65,6 +67,8 @@ else
                         <label class="form-check-label" for="spec">Enable speculative decoding</label>
                     </div>
                     <div><label class="form-label">Draft K</label><input type="number" class="form-control" @bind="_s.DraftK" /></div>
+                    <div><label class="form-label">Draft model id</label><input class="form-control" @bind="_draftModelIdText" placeholder="guid of EXL3 draft" /></div>
+                    <div><label class="form-label">N-gram min (no draft)</label><input type="number" class="form-control" @bind="_s.SpeculativeNgramMin" /></div>
                 </div>
             }
             else if (Tab == "Startup")
@@ -151,12 +155,14 @@ else
     private string? _msg;
     private bool _saving;
     private string _hfToken = "";
+    private string _draftModelIdText = "";
 
     protected override async Task OnInitializedAsync()
     {
         try
         {
             _s = await SettingsSvc.GetAsync();
+            _draftModelIdText = _s.DraftModelId is Guid g ? g.ToString() : "";
             var tokenFile = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "ExLlamaSharp", "hf-token.txt");
@@ -186,6 +192,8 @@ else
                 dest.Port = snap.Port;
                 dest.Cors = snap.Cors;
                 dest.TlsCertPath = snap.TlsCertPath;
+                dest.TlsKeyPath = snap.TlsKeyPath;
+                dest.TlsCertPassword = snap.TlsCertPassword;
                 dest.MaxNumSeqs = snap.MaxNumSeqs;
                 dest.MaxChunkSize = snap.MaxChunkSize;
                 dest.MaxBatchedTokens = snap.MaxBatchedTokens;
@@ -202,6 +210,8 @@ else
                 dest.ParallelismMode = snap.ParallelismMode;
                 dest.SpeculativeEnabled = snap.SpeculativeEnabled;
                 dest.DraftK = snap.DraftK;
+                dest.SpeculativeNgramMin = snap.SpeculativeNgramMin;
+                dest.DraftModelId = Guid.TryParse(_draftModelIdText, out var did) ? did : null;
                 dest.ModelsPath = snap.ModelsPath;
             });
             var tokenFile = Path.Combine(

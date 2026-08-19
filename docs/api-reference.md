@@ -107,16 +107,13 @@ Requires API key (except `GET /api/v1/about`, which is public for version/GPU di
 | `POST` | `/api/v1/backup` | Export backup ZIP |
 | `POST` | `/api/v1/backup/restore` | Restore from ZIP |
 | `POST` | `/api/v1/restart` | Request process restart |
+| `GET` | `/api/v1/support-bundle` | Zip of health, logs, redacted settings |
+| `GET`/`POST` | `/api/v1/ab` | A/B tests (vote via `POST /ab/vote`) |
+| `GET`/`POST` | `/api/v1/tenants` | Multi-tenant CRUD |
+| `GET`/`POST`/`DELETE` | `/api/v1/adapters` | LoRA adapters (activate via `POST /adapters/{id}/activate`) |
+| `GET` | `/api/v1/conversations` | Chat history |
 
-### Stubs (shape reserved)
-
-| Area | Paths |
-|------|--------|
-| A/B tests | `/api/v1/ab`, `/api/v1/ab/{id}`, `/api/v1/ab/vote` |
-| Tenants | `/api/v1/tenants`, `/api/v1/tenants/{id}` |
-| LoRA adapters | `/api/v1/adapters`, `/api/v1/adapters/{id}` |
-
-These return JSON placeholders until fully wired to `AbTestRouter` / tenant services / `LoraAdapterService`.
+OpenAI extras: `tools`, `response_format.json_schema`, `image_url`, `n`, `logit_bias`, `logprobs`, `min_p`, penalties, `seed`, `conversation_id`. Images/audio/assistants remain **501**.
 
 ---
 

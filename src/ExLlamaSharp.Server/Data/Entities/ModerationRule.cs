@@ -10,4 +10,5 @@ public sealed class ModerationRule
     public string Category { get; set; } = "offensive";
     public bool Enabled { get; set; } = true;
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public string TenantId { get; set; } = "default";
 }

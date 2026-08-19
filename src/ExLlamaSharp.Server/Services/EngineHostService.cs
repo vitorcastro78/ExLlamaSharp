@@ -1,5 +1,6 @@
 using ExLlamaSharp.Engine;
 using ExLlamaSharp.Server.Data;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,6 +17,8 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
     private readonly SettingsService _settings;
     private readonly IConfiguration _configuration;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly WebhookService _webhooks;
+    private readonly Microsoft.AspNetCore.SignalR.IHubContext<Hubs.DashboardHub> _hub;
     private readonly object _gate = new();
     private IInferenceEngine? _engine;
     private string? _loadedModelPath;
@@ -30,12 +33,16 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
         ILogger<EngineHostService> logger,
         SettingsService settings,
         IConfiguration configuration,
-        IServiceScopeFactory scopeFactory)
+        IServiceScopeFactory scopeFactory,
+        WebhookService webhooks,
+        Microsoft.AspNetCore.SignalR.IHubContext<Hubs.DashboardHub> hub)
     {
         _logger = logger;
         _settings = settings;
         _configuration = configuration;
         _scopeFactory = scopeFactory;
+        _webhooks = webhooks;
+        _hub = hub;
         _forceMock = configuration.GetValue("ExLlamaSharp:ForceMockEngine", false);
     }
 
@@ -150,6 +157,19 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
         {
             if (_engine is ExLlamaV3WorkerEngine worker)
             {
+                var s = _settings.PeekOrDefault();
+                var mode = (s.ParallelismMode ?? "none").Trim().ToLowerInvariant();
+                if (mode is "pipeline" or "pipe" or "pp" or "model" or "mp")
+                {
+                    throw new InvalidOperationException(
+                        $"Parallelism mode '{s.ParallelismMode}' is not supported by ExLlamaV3 1.4.2. Use 'tensor' or 'none'.");
+                }
+
+                if (s.SpeculativeEnabled)
+                {
+                    SpeculativeDecodingOptions.FromSettings(s).ValidateOrThrow();
+                }
+
                 worker.Options = WorkerOptionsFromSettings();
             }
 
@@ -190,6 +210,7 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
             modelPath,
             _engine.GetType().Name,
             _engine.IsMock);
+        _webhooks.FireAndForget("model.loaded", new { path = modelPath, model_id = modelId, mock = _engine.IsMock });
     }
 
     public async Task UnloadAsync(CancellationToken cancellationToken = default)
@@ -222,6 +243,8 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
                 _loadedModelPath = null;
                 _loadedModelId = null;
             }
+
+            _webhooks.FireAndForget("model.unloaded", new { });
         }
     }
 
@@ -298,11 +321,48 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
     private WorkerEngineOptions WorkerOptionsFromSettings()
     {
         var s = _settings.PeekOrDefault();
+        var planner = new MultiGpuPlanner();
+        var tensor = false;
+        try
+        {
+            var plan = planner.BuildPlan(s);
+            tensor = plan.Kind == ParallelismKind.Tensor;
+            if (plan.Kind is ParallelismKind.Pipeline or ParallelismKind.Model)
+            {
+                _logger.LogWarning("Parallelism mode {Mode} is not supported; using tensor/none only", s.ParallelismMode);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Multi-GPU plan invalid; loading on default device");
+        }
+
+        string? draftPath = null;
+        if (s.SpeculativeEnabled && s.DraftModelId is Guid draftId && draftId != Guid.Empty)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                draftPath = db.Models.AsNoTracking().FirstOrDefault(m => m.Id == draftId)?.Path;
+            }
+            catch
+            {
+                // ignore
+            }
+        }
+
         return new WorkerEngineOptions
         {
             MaxNumSeqs = Math.Max(1, s.MaxNumSeqs),
             MaxChunkSize = Math.Max(1, s.MaxChunkSize),
             MaxBatchedTokens = Math.Max(256, s.MaxBatchedTokens),
+            TensorParallel = tensor,
+            CudaVisibleDevices = s.CudaVisibleDevices,
+            GpuMemoryUtilization = s.GpuMemoryUtilization,
+            DraftModelPath = draftPath,
+            NumDraftTokens = s.DraftK,
+            NgramMatchMin = s.SpeculativeNgramMin,
         };
     }
 
@@ -312,7 +372,7 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false);
 
                 if (_engine is null || !_engine.IsLoaded)
                 {
@@ -321,6 +381,24 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
 
                 _ = _engine.GetMetrics();
                 Interlocked.Exchange(ref _restartAttempts, 0);
+                try
+                {
+                    var m = _engine.GetMetrics();
+                    await _hub.Clients.Group("default").SendAsync(
+                        Hubs.DashboardHub.MetricsMethod,
+                        new
+                        {
+                            tokens_per_second = m.TokensPerSecond,
+                            waiting = m.NumJobsWaiting,
+                            running = m.NumJobsRunning,
+                            loaded = _engine.IsLoaded,
+                        },
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // hub optional
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -353,10 +431,12 @@ public sealed class EngineHostService : IHostedService, IAsyncDisposable
         if (attempt > MaxRestarts)
         {
             _logger.LogCritical("Engine restart limit ({Max}) exceeded; manual intervention required", MaxRestarts);
+            _webhooks.FireAndForget("engine.crash", new { path, attempts = attempt, exhausted = true });
             return;
         }
 
         _logger.LogWarning("Restarting engine attempt {Attempt}/{Max}", attempt, MaxRestarts);
+        _webhooks.FireAndForget("engine.crash", new { path, attempts = attempt });
 
         try
         {

@@ -1,19 +1,35 @@
 @page "/adapters"
 @inject AppDbContext Db
+@inject LoraAdapterService Loras
 @using Microsoft.EntityFrameworkCore
 
 <PageTitle>Adapters — ExLlamaSharp</PageTitle>
 
 <div class="page-header">
     <h1>LoRA adapters</h1>
-    <p>Registered adapters for fine-tuned inference.</p>
+    <p>Registered PEFT adapters applied at generate time when Active.</p>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <div class="form-grid">
+            <div><label class="form-label">Name</label><input class="form-control" @bind="_name" /></div>
+            <div><label class="form-label">PEFT folder</label><input class="form-control" @bind="_path" placeholder="C:\adapters\my-lora" /></div>
+            <div><label class="form-label">Base model id</label><input class="form-control" @bind="_baseId" /></div>
+            <div class="d-flex align-items-end"><button class="btn btn-primary" @onclick="RegisterAsync">Register</button></div>
+        </div>
+        @if (!string.IsNullOrEmpty(_msg))
+        {
+            <p class="small mt-2">@_msg</p>
+        }
+    </div>
 </div>
 
 <div class="card">
     <div class="card-body p-0">
         <table class="table-clean">
             <thead>
-                <tr><th>Name</th><th>Path</th><th>Rank</th><th>Alpha</th><th>Created</th></tr>
+                <tr><th>Name</th><th>Path</th><th>Rank</th><th>Active</th><th></th></tr>
             </thead>
             <tbody>
                 @if (_items.Count == 0)
@@ -26,8 +42,11 @@
                         <td>@a.Name</td>
                         <td><code>@a.Path</code></td>
                         <td>@a.Rank</td>
-                        <td>@a.Alpha</td>
-                        <td>@a.CreatedAt.ToLocalTime().ToString("g")</td>
+                        <td>@(a.Active ? "yes" : "no")</td>
+                        <td>
+                            <button class="btn btn-sm btn-outline-secondary" @onclick="() => SetActive(a.Id, !a.Active)">@(a.Active ? "Deactivate" : "Activate")</button>
+                            <button class="btn btn-sm btn-outline-danger" @onclick="() => Delete(a.Id)">Delete</button>
+                        </td>
                     </tr>
                 }
             </tbody>
@@ -37,8 +56,14 @@
 
 @code {
     private List<LoraAdapter> _items = [];
+    private string _name = "";
+    private string _path = "";
+    private string _baseId = "";
+    private string? _msg;
 
-    protected override async Task OnInitializedAsync()
+    protected override async Task OnInitializedAsync() => await Reload();
+
+    private async Task Reload()
     {
         try
         {
@@ -48,5 +73,31 @@
         {
             _items = [];
         }
+    }
+
+    private async Task RegisterAsync()
+    {
+        _msg = null;
+        if (!Guid.TryParse(_baseId, out var mid) || string.IsNullOrWhiteSpace(_name) || string.IsNullOrWhiteSpace(_path))
+        {
+            _msg = "Name, path and base model GUID required.";
+            return;
+        }
+
+        await Loras.RegisterAsync(mid, _name, _path);
+        _name = _path = _baseId = "";
+        await Reload();
+    }
+
+    private async Task SetActive(Guid id, bool active)
+    {
+        await Loras.SetActiveAsync(id, active);
+        await Reload();
+    }
+
+    private async Task Delete(Guid id)
+    {
+        await Loras.DeleteAsync(id);
+        await Reload();
     }
 }

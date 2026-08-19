@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using ExLlamaSharp.Chat;
 using ExLlamaSharp.Engine;
 using ExLlamaSharp.Server.Auth;
@@ -28,7 +28,7 @@ public static class OpenAiEndpoints
         v1.MapPost("/detokenize", DetokenizeAsync);
         v1.MapGet("/metrics", MetricsJsonAsync);
 
-        // Catch-all for unimplemented OpenAI routes â†’ 501 shaped error
+        // Catch-all for unimplemented OpenAI routes -> 501 shaped error
         v1.Map("{**path}", (HttpContext ctx) =>
         {
             ctx.Response.StatusCode = StatusCodes.Status501NotImplemented;
@@ -51,7 +51,11 @@ public static class OpenAiEndpoints
         ContentModerationService moderation,
         AuditService audit,
         RateLimiter rateLimiter,
-        AppDbContext db)
+        AppDbContext db,
+        AbTestRouter abTests,
+        LoraAdapterService loras,
+        ConversationService conversations,
+        WebhookService webhooks)
     {
         if (request.Messages is null || request.Messages.Count == 0)
         {
@@ -67,25 +71,50 @@ public static class OpenAiEndpoints
                 statusCode: StatusCodes.Status403Forbidden);
         }
 
-        var modelId = await ResolveModelNameAsync(request.Model, engineHost, db, http.RequestAborted)
+        var resolved = await ResolveModelAsync(request.Model, engineHost, db, abTests, http, http.RequestAborted)
             .ConfigureAwait(false);
+        var modelId = resolved.Name;
+
+        var imageUrls = ExtractImageUrls(request.Messages);
+        var settings = await settingsService.GetAsync(http.RequestAborted).ConfigureAwait(false);
+        if (imageUrls.Count > 0 && settings.SpeculativeEnabled)
+        {
+            return Results.Json(
+                ErrorResponse.Create(
+                    "Speculative decoding cannot be combined with image_url.",
+                    code: "unsupported_parameter"),
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        if (request.ResponseFormat?.Type is "json_schema"
+            && request.ResponseFormat.JsonSchema is null)
+        {
+            return Results.Json(
+                ErrorResponse.Create("response_format.json_schema is required when type is json_schema.", code: "invalid_response_format"),
+                statusCode: StatusCodes.Status400BadRequest);
+        }
 
         var messages = request.Messages.Select(m => new ChatMessage
         {
             Role = ParseRole(m.Role),
             Content = m.GetTextContent(),
             Name = m.Name,
+            ToolCallId = m.ToolCallId,
+            Parts = ExtractParts(m),
         }).ToList();
 
         var prompt = ChatTemplate.Format(messages, addGenerationPrompt: true);
         var mod = await moderation.EvaluateAsync(prompt, http.RequestAborted).ConfigureAwait(false);
         if (!mod.Allowed)
         {
+            webhooks.FireAndForget("moderation.block", new { endpoint = "/v1/chat/completions", category = mod.Category });
             return Results.Json(
                 ErrorResponse.Create(mod.Message ?? "Content blocked by moderation.", "content_filter", "content_filter"),
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
+        var n = Math.Clamp(request.N ?? 1, 1, 8);
+        var loraPaths = await loras.GetActivePathsAsync(http.GetTenantId(), http.RequestAborted).ConfigureAwait(false);
         var timeoutCts = await CreateTimeoutCtsAsync(settingsService, http.RequestAborted).ConfigureAwait(false);
         var engineRequest = new CompletionRequest
         {
@@ -96,9 +125,41 @@ public static class OpenAiEndpoints
             Temperature = request.Temperature ?? 0.7f,
             TopP = request.TopP ?? 0.9f,
             TopK = request.TopK ?? 40,
+            MinP = request.MinP ?? 0,
+            PresencePenalty = request.PresencePenalty ?? 0,
+            FrequencyPenalty = request.FrequencyPenalty ?? 0,
+            Seed = request.Seed,
+            LogitBias = ParseLogitBias(request.LogitBias),
+            Logprobs = request.Logprobs == true,
+            TopLogprobs = request.TopLogprobs ?? 0,
+            JsonSchema = SerializeJsonSchema(request.ResponseFormat),
+            ToolsJson = request.Tools is { Count: > 0 } ? JsonSerializer.Serialize(request.Tools) : null,
+            ToolChoice = request.ToolChoice?.ToString(),
+            LoraPaths = loraPaths,
+            ImageUrls = imageUrls,
             Priority = InvertPriority(http.GetPriority()),
             JobId = Guid.NewGuid(),
         };
+
+        Guid? conversationId = null;
+        try
+        {
+            var conv = await conversations.GetOrCreateAsync(
+                    request.ConversationId,
+                    http.GetTenantId(),
+                    null,
+                    engineHost.LoadedModelId,
+                    messages.LastOrDefault(m => m.Role == ChatRole.User)?.Content,
+                    http.RequestAborted)
+                .ConfigureAwait(false);
+            conversationId = conv.Id;
+            await conversations.AppendAsync(conv.Id, "user", messages.LastOrDefault(m => m.Role == ChatRole.User)?.Content ?? prompt, ct: http.RequestAborted)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // persistence is best-effort
+        }
 
         var started = DateTime.UtcNow;
         try
@@ -109,6 +170,68 @@ public static class OpenAiEndpoints
         {
             timeoutCts.Dispose();
             return OpenAiCompletionRunner.JsonError(ex.Message, "server_error", "engine_not_ready", StatusCodes.Status503ServiceUnavailable);
+        }
+
+        if (n > 1 && !request.Stream)
+        {
+            var tasks = Enumerable.Range(0, n).Select(_ => engineHost.Engine.SubmitAsync(engineRequest with { JobId = Guid.NewGuid() }, timeoutCts.Token));
+            CompletionResult[] results;
+            try
+            {
+                results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                timeoutCts.Dispose();
+                return OpenAiCompletionRunner.JsonError(ex.Message, "server_error", "inference_failed", StatusCodes.Status502BadGateway);
+            }
+
+            timeoutCts.Dispose();
+            var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var choices = new List<ChatCompletionChoice>();
+            var promptTok = 0;
+            var completionTok = 0;
+            for (var i = 0; i < results.Length; i++)
+            {
+                var r = results[i];
+                promptTok = Math.Max(promptTok, r.PromptTokens);
+                completionTok += r.CompletionTokens;
+                var outMod = await moderation.EvaluateAsync(r.Text, http.RequestAborted).ConfigureAwait(false);
+                if (!outMod.Allowed)
+                {
+                    webhooks.FireAndForget("moderation.block", new { endpoint = "/v1/chat/completions", side = "output" });
+                }
+
+                var (content, toolCalls, finish) = ParseAssistantPayload(r.Text, request.Tools);
+                if (!outMod.Allowed)
+                {
+                    content = null;
+                    toolCalls = null;
+                    finish = "content_filter";
+                }
+
+                choices.Add(new ChatCompletionChoice
+                {
+                    Index = i,
+                    Message = new ChatCompletionResponseMessage { Role = "assistant", Content = content, ToolCalls = toolCalls },
+                    FinishReason = r.Cancelled ? "cancelled" : finish,
+                });
+            }
+
+            return Results.Json(new ChatCompletionResponse
+            {
+                Id = $"chatcmpl-{engineRequest.JobId:N}",
+                Created = created,
+                Model = modelId,
+                Choices = choices,
+                ConversationId = conversationId,
+                Usage = new UsageInfo
+                {
+                    PromptTokens = promptTok,
+                    CompletionTokens = completionTok,
+                    TotalTokens = promptTok + completionTok,
+                },
+            }, JsonOptions);
         }
 
         return await OpenAiCompletionRunner.RunAsync(
@@ -122,30 +245,43 @@ public static class OpenAiEndpoints
                 Endpoint = "/v1/chat/completions",
                 CompletionId = $"chatcmpl-{engineRequest.JobId:N}",
                 SseKind = OpenAiSseKind.Chat,
-                ToJson = (completed, created) => new ChatCompletionResponse
+                AbTestId = resolved.AbTestId,
+                ModelVariant = resolved.Variant,
+                ConversationId = conversationId,
+                Moderation = moderation,
+                Webhooks = webhooks,
+                HasTools = request.Tools is { Count: > 0 },
+                Conversations = conversations,
+                ToJson = (completed, created) =>
                 {
-                    Id = $"chatcmpl-{completed.JobId:N}",
-                    Created = created,
-                    Model = modelId,
-                    Choices =
-                    [
-                        new ChatCompletionChoice
-                        {
-                            Index = 0,
-                            Message = new ChatCompletionResponseMessage
-                            {
-                                Role = "assistant",
-                                Content = completed.Text,
-                            },
-                            FinishReason = completed.Cancelled ? "cancelled" : "stop",
-                        },
-                    ],
-                    Usage = new UsageInfo
+                    var (content, toolCalls, finish) = ParseAssistantPayload(completed.Text, request.Tools);
+                    return new ChatCompletionResponse
                     {
-                        PromptTokens = completed.PromptTokens,
-                        CompletionTokens = completed.CompletionTokens,
-                        TotalTokens = completed.PromptTokens + completed.CompletionTokens,
-                    },
+                        Id = $"chatcmpl-{completed.JobId:N}",
+                        Created = created,
+                        Model = modelId,
+                        ConversationId = conversationId,
+                        Choices =
+                        [
+                            new ChatCompletionChoice
+                            {
+                                Index = 0,
+                                Message = new ChatCompletionResponseMessage
+                                {
+                                    Role = "assistant",
+                                    Content = content,
+                                    ToolCalls = toolCalls,
+                                },
+                                FinishReason = completed.Cancelled ? "cancelled" : finish,
+                            },
+                        ],
+                        Usage = new UsageInfo
+                        {
+                            PromptTokens = completed.PromptTokens,
+                            CompletionTokens = completed.CompletionTokens,
+                            TotalTokens = completed.PromptTokens + completed.CompletionTokens,
+                        },
+                    };
                 },
             },
             timeoutCts,
@@ -162,7 +298,8 @@ public static class OpenAiEndpoints
         ContentModerationService moderation,
         AuditService audit,
         RateLimiter rateLimiter,
-        AppDbContext db)
+        AppDbContext db,
+        AbTestRouter abTests)
     {
         if (!http.HasScope("completions") && !http.HasScope("chat"))
         {
@@ -187,8 +324,9 @@ public static class OpenAiEndpoints
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        var modelId = await ResolveModelNameAsync(request.Model, engineHost, db, http.RequestAborted)
+        var resolved = await ResolveModelAsync(request.Model, engineHost, db, abTests, http, http.RequestAborted)
             .ConfigureAwait(false);
+        var modelId = resolved.Name;
 
         var timeoutCts = await CreateTimeoutCtsAsync(settingsService, http.RequestAborted).ConfigureAwait(false);
         var engineRequest = new CompletionRequest
@@ -198,6 +336,14 @@ public static class OpenAiEndpoints
             Temperature = request.Temperature ?? 0.7f,
             TopP = request.TopP ?? 0.9f,
             TopK = request.TopK ?? 40,
+            MinP = request.MinP ?? 0,
+            PresencePenalty = request.PresencePenalty ?? 0,
+            FrequencyPenalty = request.FrequencyPenalty ?? 0,
+            Seed = request.Seed,
+            LogitBias = ParseLogitBias(request.LogitBias),
+            Logprobs = request.Logprobs == true,
+            TopLogprobs = request.TopLogprobs ?? 0,
+            StopStrings = ReadStopStrings(request.Stop),
             Priority = InvertPriority(http.GetPriority()),
             JobId = Guid.NewGuid(),
         };
@@ -224,6 +370,8 @@ public static class OpenAiEndpoints
                 Endpoint = "/v1/completions",
                 CompletionId = $"cmpl-{engineRequest.JobId:N}",
                 SseKind = OpenAiSseKind.Completion,
+                AbTestId = resolved.AbTestId,
+                ModelVariant = resolved.Variant,
                 ToJson = (completed, created) => new CompletionResponse
                 {
                     Id = $"cmpl-{completed.JobId:N}",
@@ -308,8 +456,10 @@ public static class OpenAiEndpoints
         EmbeddingRequest request,
         HttpContext http,
         EmbeddingService embeddings,
+        ContentModerationService moderation,
         EngineHostService engineHost,
-        AppDbContext db)
+        AppDbContext db,
+        WebhookService webhooks)
     {
         if (!http.HasScope("embeddings") && !http.HasScope("admin"))
         {
@@ -324,6 +474,18 @@ public static class OpenAiEndpoints
             return Results.Json(
                 ErrorResponse.Create("input is required", code: "invalid_input"),
                 statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        foreach (var text in inputs)
+        {
+            var mod = await moderation.EvaluateAsync(text, http.RequestAborted).ConfigureAwait(false);
+            if (!mod.Allowed)
+            {
+                webhooks.FireAndForget("moderation.block", new { endpoint = "/v1/embeddings", category = mod.Category });
+                return Results.Json(
+                    ErrorResponse.Create(mod.Message ?? "Content blocked by moderation.", "content_filter", "content_filter"),
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
         }
 
         var vectors = await embeddings.EmbedBatchAsync(inputs, http.RequestAborted).ConfigureAwait(false);
@@ -431,15 +593,49 @@ public static class OpenAiEndpoints
         }
     }
 
+    private sealed record ResolvedModel(string Name, Guid? AbTestId = null, string? Variant = null);
+
     private static async Task<string> ResolveModelNameAsync(
         string? requested,
         EngineHostService engineHost,
         AppDbContext db,
+        CancellationToken ct) =>
+        (await ResolveModelAsync(requested, engineHost, db, abTests: null, http: null, ct).ConfigureAwait(false)).Name;
+
+    private static async Task<ResolvedModel> ResolveModelAsync(
+        string? requested,
+        EngineHostService engineHost,
+        AppDbContext db,
+        AbTestRouter? abTests,
+        HttpContext? http,
         CancellationToken ct)
     {
+        if (!string.IsNullOrWhiteSpace(requested) && abTests is not null)
+        {
+            Guid? testId = Guid.TryParse(requested, out var parsed) ? parsed : null;
+            AbTest? test = null;
+            if (testId is Guid tid)
+            {
+                test = await db.AbTests.AsNoTracking().FirstOrDefaultAsync(t => t.Id == tid && t.Active, ct)
+                    .ConfigureAwait(false);
+            }
+
+            test ??= await db.AbTests.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.Active && t.Name == requested, ct)
+                .ConfigureAwait(false);
+            if (test is not null)
+            {
+                var key = http?.GetKeyId()?.ToString("N") ?? requested;
+                var route = abTests.Route(test, key);
+                var model = await db.Models.AsNoTracking().FirstOrDefaultAsync(m => m.Id == route.ModelId, ct)
+                    .ConfigureAwait(false);
+                return new ResolvedModel(model?.Alias ?? route.ModelId.ToString("N"), route.AbTestId, route.Variant);
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(requested))
         {
-            return requested;
+            return new ResolvedModel(requested);
         }
 
         if (engineHost.LoadedModelId is Guid id)
@@ -449,13 +645,155 @@ public static class OpenAiEndpoints
                 .ConfigureAwait(false);
             if (record?.Alias is not null)
             {
-                return record.Alias;
+                return new ResolvedModel(record.Alias);
             }
 
-            return id.ToString("N");
+            return new ResolvedModel(id.ToString("N"));
         }
 
-        return "default";
+        return new ResolvedModel("default");
+    }
+
+    private static Dictionary<int, float>? ParseLogitBias(Dictionary<string, float>? bias)
+    {
+        if (bias is null || bias.Count == 0)
+        {
+            return null;
+        }
+
+        var map = new Dictionary<int, float>();
+        foreach (var kv in bias)
+        {
+            if (int.TryParse(kv.Key, out var token))
+            {
+                map[token] = kv.Value;
+            }
+        }
+
+        return map.Count == 0 ? null : map;
+    }
+
+    private static string? SerializeJsonSchema(ResponseFormat? format)
+    {
+        if (format?.JsonSchema is not JsonElement schema || schema.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
+        {
+            return format?.Type is "json_object" ? """{"type":"object"}""" : null;
+        }
+
+        return schema.ValueKind == JsonValueKind.String
+            ? schema.GetString()
+            : schema.GetRawText();
+    }
+
+    private static List<string> ExtractImageUrls(IEnumerable<ChatCompletionMessage> messages)
+    {
+        var urls = new List<string>();
+        foreach (var m in messages)
+        {
+            if (m.Content is not JsonElement content || content.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var el in content.EnumerateArray())
+            {
+                if (el.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+
+                if (!el.TryGetProperty("type", out var type) || type.GetString() != "image_url")
+                {
+                    continue;
+                }
+
+                if (el.TryGetProperty("image_url", out var iu))
+                {
+                    if (iu.ValueKind == JsonValueKind.String)
+                    {
+                        urls.Add(iu.GetString() ?? "");
+                    }
+                    else if (iu.ValueKind == JsonValueKind.Object && iu.TryGetProperty("url", out var url))
+                    {
+                        urls.Add(url.GetString() ?? "");
+                    }
+                }
+            }
+        }
+
+        return urls.Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
+    }
+
+    private static List<ChatContentPart>? ExtractParts(ChatCompletionMessage m)
+    {
+        if (m.Content is not JsonElement content || content.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var parts = new List<ChatContentPart>();
+        foreach (var el in content.EnumerateArray())
+        {
+            if (el.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var type = el.TryGetProperty("type", out var t) ? t.GetString() ?? "text" : "text";
+            string? text = null;
+            string? image = null;
+            if (el.TryGetProperty("text", out var te))
+            {
+                text = te.GetString();
+            }
+
+            if (el.TryGetProperty("image_url", out var iu))
+            {
+                image = iu.ValueKind == JsonValueKind.String
+                    ? iu.GetString()
+                    : iu.TryGetProperty("url", out var u) ? u.GetString() : null;
+            }
+
+            parts.Add(new ChatContentPart { Type = type, Text = text, ImageUrl = image });
+        }
+
+        return parts.Count == 0 ? null : parts;
+    }
+
+    private static (string? Content, List<ChatToolCall>? ToolCalls, string Finish) ParseAssistantPayload(
+        string text,
+        List<ChatTool>? tools)
+    {
+        if (tools is not { Count: > 0 } || string.IsNullOrWhiteSpace(text))
+        {
+            return (text, null, "stop");
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            var name = root.TryGetProperty("name", out var n) ? n.GetString() : null;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return (text, null, "stop");
+            }
+
+            var args = root.TryGetProperty("arguments", out var a)
+                ? a.ValueKind == JsonValueKind.String ? a.GetString() ?? "{}" : a.GetRawText()
+                : "{}";
+            return (null, [
+                new ChatToolCall
+                {
+                    Id = "call_" + Guid.NewGuid().ToString("N")[..12],
+                    Function = new ChatToolCallFunction { Name = name, Arguments = args },
+                },
+            ], "tool_calls");
+        }
+        catch (JsonException)
+        {
+            return (text, null, "stop");
+        }
     }
 
     private static List<string> ReadStopStrings(JsonElement? stop)
@@ -500,7 +838,7 @@ public static class OpenAiEndpoints
         _ => ChatRole.User,
     };
 
-    /// <summary>API key priority 1 (highest) â†’ engine priority higher number scheduled sooner.</summary>
+    /// <summary>API key priority 1 (highest) -> engine priority: higher number = scheduled sooner.</summary>
     private static int InvertPriority(int apiKeyPriority) => Math.Clamp(11 - apiKeyPriority, 1, 10);
 
     private static async Task<CancellationTokenSource> CreateTimeoutCtsAsync(

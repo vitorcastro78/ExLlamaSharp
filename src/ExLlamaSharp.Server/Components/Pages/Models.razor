@@ -292,15 +292,8 @@ else
 
         try
         {
-            var rec = new ModelRecord
-            {
-                Path = _importPath.Trim(),
-                Alias = string.IsNullOrWhiteSpace(_importAlias) ? Path.GetFileName(_importPath.Trim()) : _importAlias.Trim(),
-                TenantId = "default",
-            };
-            Db.Models.Add(rec);
-            await Db.SaveChangesAsync();
-            _msg = "Imported.";
+            var job = await Jobs.EnqueueImportAsync(_importPath.Trim());
+            _msg = $"Import job {job.JobId:N} queued.";
             await ReloadAsync();
             Tab = "mine";
         }

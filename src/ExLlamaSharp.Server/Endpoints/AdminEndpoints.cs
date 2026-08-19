@@ -69,22 +69,25 @@ public static class AdminEndpoints
 
         api.MapPost("/backup", BackupAsync);
         api.MapPost("/backup/restore", RestoreAsync);
-        api.MapPost("/restart", RestartAsync);
+        api.MapGet("/support-bundle", SupportBundleAsync);
 
-        // Stubs
-        api.MapGet("/ab", () => Results.Json(new StubListResponse { Message = "A/B tests stub" }, JsonOptions));
-        api.MapGet("/ab/{id:guid}", (Guid id) => Results.Json(new { id, active = false, message = "A/B stub" }, JsonOptions));
-        api.MapPost("/ab", () => Results.Json(new { id = Guid.NewGuid(), message = "A/B create stub" }, JsonOptions));
-        api.MapPost("/ab/vote", () => Results.Json(new { ok = true, message = "A/B vote stub" }, JsonOptions));
+        api.MapGet("/ab", ListAbAsync);
+        api.MapGet("/ab/{id:guid}", GetAbAsync);
+        api.MapPost("/ab", CreateAbAsync);
+        api.MapPost("/ab/vote", VoteAbAsync);
 
-        api.MapGet("/tenants", () => Results.Json(new StubListResponse { Message = "Tenants stub" }, JsonOptions));
-        api.MapGet("/tenants/{id}", (string id) => Results.Json(new { id, name = id, message = "Tenant stub" }, JsonOptions));
-        api.MapPost("/tenants", () => Results.Json(new { id = "new", message = "Tenant create stub" }, JsonOptions));
+        api.MapGet("/tenants", ListTenantsAsync);
+        api.MapGet("/tenants/{id}", GetTenantAsync);
+        api.MapPost("/tenants", CreateTenantAsync);
 
-        api.MapGet("/adapters", () => Results.Json(new StubListResponse { Message = "LoRA adapters stub" }, JsonOptions));
-        api.MapGet("/adapters/{id:guid}", (Guid id) => Results.Json(new { id, message = "Adapter stub" }, JsonOptions));
-        api.MapPost("/adapters", () => Results.Json(new { id = Guid.NewGuid(), message = "Adapter create stub" }, JsonOptions));
-        api.MapDelete("/adapters/{id:guid}", (Guid id) => Results.Json(new { id, deleted = true, message = "Adapter delete stub" }, JsonOptions));
+        api.MapGet("/adapters", ListAdaptersAsync);
+        api.MapGet("/adapters/{id:guid}", GetAdapterAsync);
+        api.MapPost("/adapters", CreateAdapterAsync);
+        api.MapPost("/adapters/{id:guid}/activate", ActivateAdapterAsync);
+        api.MapDelete("/adapters/{id:guid}", DeleteAdapterAsync);
+
+        api.MapGet("/conversations", ListConversationsAsync);
+        api.MapGet("/conversations/{id:guid}", GetConversationAsync);
 
         return app;
     }
@@ -439,8 +442,10 @@ public static class AdminEndpoints
 
     private static async Task<IResult> CreateKeyAsync(
         CreateApiKeyRequest body,
+        HttpContext http,
         AppDbContext db,
         KeyCacheService keyCache,
+        TenantQuotaService quotas,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(body.Name))
@@ -448,6 +453,16 @@ public static class AdminEndpoints
             return Results.Json(
                 ErrorResponse.Create("name is required", code: "invalid_name"),
                 statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        var tenantId = body.TenantId ?? http.GetTenantId() ?? "default";
+        try
+        {
+            await quotas.EnsureCanCreateKeyAsync(tenantId, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Json(ErrorResponse.Create(ex.Message, code: "quota_exceeded"), statusCode: StatusCodes.Status429TooManyRequests);
         }
 
         var raw = "sk-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
@@ -464,7 +479,7 @@ public static class AdminEndpoints
             CostPerMillionTokens = body.CostPerMillionTokens ?? 0,
             ExpiresAt = body.ExpiresAt,
             UserId = body.UserId,
-            TenantId = body.TenantId ?? "default",
+            TenantId = tenantId,
         };
 
         db.ApiKeys.Add(entity);
@@ -479,6 +494,7 @@ public static class AdminEndpoints
         Guid id,
         AppDbContext db,
         KeyCacheService keyCache,
+        WebhookService webhooks,
         CancellationToken ct)
     {
         var key = await db.ApiKeys.FirstOrDefaultAsync(k => k.Id == id, ct).ConfigureAwait(false);
@@ -492,6 +508,7 @@ public static class AdminEndpoints
         key.Revoked = true;
         await db.SaveChangesAsync(ct).ConfigureAwait(false);
         keyCache.Invalidate(key.KeyHash);
+        webhooks.FireAndForget("key.revoked", new { id, tenant_id = key.TenantId });
         return Results.Json(new { deleted = true, id }, JsonOptions);
     }
 
@@ -501,13 +518,28 @@ public static class AdminEndpoints
         return Results.Json(new { data = users.Select(ToUserDto) }, JsonOptions);
     }
 
-    private static async Task<IResult> CreateUserAsync(CreateUserRequest body, AppDbContext db, CancellationToken ct)
+    private static async Task<IResult> CreateUserAsync(
+        CreateUserRequest body,
+        HttpContext http,
+        AppDbContext db,
+        TenantQuotaService quotas,
+        CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.Password))
         {
             return Results.Json(
                 ErrorResponse.Create("username and password required", code: "invalid_user"),
                 statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        var tenantId = body.TenantId ?? http.GetTenantId() ?? "default";
+        try
+        {
+            await quotas.EnsureCanCreateUserAsync(tenantId, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Results.Json(ErrorResponse.Create(ex.Message, code: "quota_exceeded"), statusCode: StatusCodes.Status429TooManyRequests);
         }
 
         var exists = await db.Users.AnyAsync(u => u.Username == body.Username, ct).ConfigureAwait(false);
@@ -523,7 +555,7 @@ public static class AdminEndpoints
             Username = body.Username,
             PasswordHash = HashPassword(body.Password),
             Role = body.Role,
-            TenantId = body.TenantId ?? "default",
+            TenantId = tenantId,
             CreatedAt = DateTime.UtcNow,
         };
         db.Users.Add(user);
@@ -583,6 +615,7 @@ public static class AdminEndpoints
 
     private static async Task<IResult> CreateModerationRuleAsync(
         ModerationRuleRequest body,
+        HttpContext http,
         AppDbContext db,
         ContentModerationService moderation,
         CancellationToken ct)
@@ -600,6 +633,7 @@ public static class AdminEndpoints
             Action = body.Action,
             Category = body.Category,
             Enabled = body.Enabled,
+            TenantId = http.GetTenantId(),
             CreatedAt = DateTime.UtcNow,
         };
         db.ModerationRules.Add(rule);
@@ -729,6 +763,207 @@ public static class AdminEndpoints
         return Results.Json(new { restarting = true }, JsonOptions);
     }
 
+    private static async Task<IResult> SupportBundleAsync(SupportBundleService bundle, CancellationToken ct)
+    {
+        var bytes = await bundle.CreateZipAsync(ct).ConfigureAwait(false);
+        var name = $"exllamasharp-support-{DateTime.UtcNow:yyyyMMddHHmmss}.zip";
+        return Results.File(bytes, "application/zip", name);
+    }
+
+    private static async Task<IResult> ListAbAsync(HttpContext http, AppDbContext db, CancellationToken ct)
+    {
+        var tenant = http.GetTenantId();
+        var tests = await db.AbTests.AsNoTracking()
+            .Where(t => t.TenantId == tenant)
+            .OrderByDescending(t => t.CreatedAt)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        return Results.Json(new { data = tests.Select(ToAbDto) }, JsonOptions);
+    }
+
+    private static async Task<IResult> GetAbAsync(Guid id, HttpContext http, AppDbContext db, CancellationToken ct)
+    {
+        var test = await db.AbTests.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id, ct).ConfigureAwait(false);
+        if (test is null)
+        {
+            return Results.Json(ErrorResponse.Create("A/B test not found", code: "ab_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(ToAbDto(test), JsonOptions);
+    }
+
+    private static async Task<IResult> CreateAbAsync(AbTestRequest body, HttpContext http, AppDbContext db, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(body.Name) || body.ModelAId == Guid.Empty || body.ModelBId == Guid.Empty)
+        {
+            return Results.Json(ErrorResponse.Create("name, model_a_id and model_b_id are required", code: "invalid_ab"), statusCode: 400);
+        }
+
+        var test = new AbTest
+        {
+            Name = body.Name.Trim(),
+            ModelAId = body.ModelAId,
+            ModelBId = body.ModelBId,
+            SplitRatio = body.SplitRatio is > 0 and <= 1 ? body.SplitRatio.Value : 0.5,
+            Active = body.Active ?? true,
+            TenantId = http.GetTenantId(),
+            CreatedAt = DateTime.UtcNow,
+        };
+        db.AbTests.Add(test);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return Results.Json(ToAbDto(test), JsonOptions, statusCode: 201);
+    }
+
+    private static async Task<IResult> VoteAbAsync(AbVoteRequest body, AppDbContext db, CancellationToken ct)
+    {
+        var test = await db.AbTests.FirstOrDefaultAsync(t => t.Id == body.Id, ct).ConfigureAwait(false);
+        if (test is null)
+        {
+            return Results.Json(ErrorResponse.Create("A/B test not found", code: "ab_not_found"), statusCode: 404);
+        }
+
+        var vote = (body.Vote ?? "").Trim().ToUpperInvariant();
+        if (vote is "A" or "B")
+        {
+            test.SplitRatio = vote == "A"
+                ? Math.Clamp(test.SplitRatio + 0.02, 0.05, 0.95)
+                : Math.Clamp(test.SplitRatio - 0.02, 0.05, 0.95);
+            await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+
+        return Results.Json(new { ok = true, id = test.Id, split_ratio = test.SplitRatio, vote }, JsonOptions);
+    }
+
+    private static async Task<IResult> ListTenantsAsync(AppDbContext db, CancellationToken ct)
+    {
+        var tenants = await db.Tenants.AsNoTracking().Include(t => t.Quota).OrderBy(t => t.Name).ToListAsync(ct).ConfigureAwait(false);
+        return Results.Json(new { data = tenants.Select(ToTenantDto) }, JsonOptions);
+    }
+
+    private static async Task<IResult> GetTenantAsync(string id, AppDbContext db, CancellationToken ct)
+    {
+        var tenant = await db.Tenants.AsNoTracking().Include(t => t.Quota)
+            .FirstOrDefaultAsync(t => t.Id == id, ct).ConfigureAwait(false);
+        if (tenant is null)
+        {
+            return Results.Json(ErrorResponse.Create("Tenant not found", code: "tenant_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(ToTenantDto(tenant), JsonOptions);
+    }
+
+    private static async Task<IResult> CreateTenantAsync(TenantRequest body, AppDbContext db, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(body.Id) || string.IsNullOrWhiteSpace(body.Name))
+        {
+            return Results.Json(ErrorResponse.Create("id and name are required", code: "invalid_tenant"), statusCode: 400);
+        }
+
+        var id = body.Id.Trim().ToLowerInvariant();
+        if (await db.Tenants.AnyAsync(t => t.Id == id, ct).ConfigureAwait(false))
+        {
+            return Results.Json(ErrorResponse.Create("Tenant already exists", code: "tenant_exists"), statusCode: 409);
+        }
+
+        var tenant = new Tenant
+        {
+            Id = id,
+            Name = body.Name.Trim(),
+            Subdomain = string.IsNullOrWhiteSpace(body.Subdomain) ? null : body.Subdomain.Trim(),
+            Active = true,
+            CreatedAt = DateTime.UtcNow,
+            Quota = new TenantQuota { TenantId = id },
+        };
+        db.Tenants.Add(tenant);
+        await db.SaveChangesAsync(ct).ConfigureAwait(false);
+        return Results.Json(ToTenantDto(tenant), JsonOptions, statusCode: 201);
+    }
+
+    private static async Task<IResult> ListAdaptersAsync(HttpContext http, LoraAdapterService loras, CancellationToken ct)
+    {
+        var items = await loras.ListAsync(http.GetTenantId(), ct).ConfigureAwait(false);
+        return Results.Json(new { data = items.Select(ToAdapterDto) }, JsonOptions);
+    }
+
+    private static async Task<IResult> GetAdapterAsync(Guid id, LoraAdapterService loras, CancellationToken ct)
+    {
+        var item = await loras.GetAsync(id, ct).ConfigureAwait(false);
+        if (item is null)
+        {
+            return Results.Json(ErrorResponse.Create("Adapter not found", code: "adapter_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(ToAdapterDto(item), JsonOptions);
+    }
+
+    private static async Task<IResult> CreateAdapterAsync(AdapterRequest body, HttpContext http, LoraAdapterService loras, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(body.Name) || string.IsNullOrWhiteSpace(body.Path) || body.BaseModelId == Guid.Empty)
+        {
+            return Results.Json(ErrorResponse.Create("name, path and base_model_id are required", code: "invalid_adapter"), statusCode: 400);
+        }
+
+        var entity = await loras.RegisterAsync(body.BaseModelId, body.Name, body.Path, http.GetTenantId(), body.Rank ?? 16, body.Alpha ?? 32, ct)
+            .ConfigureAwait(false);
+        return Results.Json(ToAdapterDto(entity), JsonOptions, statusCode: 201);
+    }
+
+    private static async Task<IResult> ActivateAdapterAsync(Guid id, LoraAdapterService loras, CancellationToken ct)
+    {
+        var ok = await loras.SetActiveAsync(id, true, ct).ConfigureAwait(false);
+        if (!ok)
+        {
+            return Results.Json(ErrorResponse.Create("Adapter not found", code: "adapter_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(new { id, active = true }, JsonOptions);
+    }
+
+    private static async Task<IResult> DeleteAdapterAsync(Guid id, LoraAdapterService loras, CancellationToken ct)
+    {
+        var ok = await loras.DeleteAsync(id, ct).ConfigureAwait(false);
+        if (!ok)
+        {
+            return Results.Json(ErrorResponse.Create("Adapter not found", code: "adapter_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(new { id, deleted = true }, JsonOptions);
+    }
+
+    private static async Task<IResult> ListConversationsAsync(HttpContext http, ConversationService convos, CancellationToken ct)
+    {
+        var list = await convos.ListAsync(http.GetTenantId(), 50, ct).ConfigureAwait(false);
+        return Results.Json(new
+        {
+            data = list.Select(c => new
+            {
+                id = c.Id,
+                title = c.Title,
+                model_id = c.ModelId,
+                tenant_id = c.TenantId,
+                created_at = c.CreatedAt,
+                updated_at = c.UpdatedAt,
+            }),
+        }, JsonOptions);
+    }
+
+    private static async Task<IResult> GetConversationAsync(Guid id, HttpContext http, ConversationService convos, CancellationToken ct)
+    {
+        var conv = await convos.GetWithMessagesAsync(id, http.GetTenantId(), ct).ConfigureAwait(false);
+        if (conv is null)
+        {
+            return Results.Json(ErrorResponse.Create("Conversation not found", code: "conversation_not_found"), statusCode: 404);
+        }
+
+        return Results.Json(new
+        {
+            id = conv.Id,
+            title = conv.Title,
+            model_id = conv.ModelId,
+            messages = conv.Messages.OrderBy(m => m.CreatedAt).Select(m => new { m.Role, m.Content, m.CreatedAt }),
+        }, JsonOptions);
+    }
+
     // --- mapping helpers ---
 
     private static SettingsDto ToSettingsDto(AppSettings s) => new()
@@ -737,6 +972,8 @@ public static class AdminEndpoints
         Port = s.Port,
         Cors = s.Cors,
         TlsCertPath = s.TlsCertPath,
+        TlsKeyPath = s.TlsKeyPath,
+        TlsCertPassword = s.TlsCertPassword,
         MaxNumSeqs = s.MaxNumSeqs,
         MaxChunkSize = s.MaxChunkSize,
         MaxBatchedTokens = s.MaxBatchedTokens,
@@ -755,6 +992,7 @@ public static class AdminEndpoints
         SpeculativeEnabled = s.SpeculativeEnabled,
         DraftModelId = s.DraftModelId,
         DraftK = s.DraftK,
+        SpeculativeNgramMin = s.SpeculativeNgramMin,
         ModelsPath = s.ModelsPath,
     };
 
@@ -764,6 +1002,8 @@ public static class AdminEndpoints
         if (body.Port is int port) s.Port = port;
         if (body.Cors is not null) s.Cors = body.Cors;
         if (body.TlsCertPath is not null || replace) s.TlsCertPath = body.TlsCertPath;
+        if (body.TlsKeyPath is not null || replace) s.TlsKeyPath = body.TlsKeyPath;
+        if (body.TlsCertPassword is not null || replace) s.TlsCertPassword = body.TlsCertPassword;
         if (body.MaxNumSeqs is int mns) s.MaxNumSeqs = mns;
         if (body.MaxChunkSize is int mcs) s.MaxChunkSize = mcs;
         if (body.MaxBatchedTokens is int mbt) s.MaxBatchedTokens = mbt;
@@ -782,6 +1022,7 @@ public static class AdminEndpoints
         if (body.SpeculativeEnabled is bool se) s.SpeculativeEnabled = se;
         if (body.DraftModelId is not null || replace) s.DraftModelId = body.DraftModelId;
         if (body.DraftK is int dk) s.DraftK = dk;
+        if (body.SpeculativeNgramMin is int ng) s.SpeculativeNgramMin = ng;
         if (body.ModelsPath is not null) s.ModelsPath = body.ModelsPath;
     }
 
@@ -881,6 +1122,47 @@ public static class AdminEndpoints
         Category = r.Category,
         Enabled = r.Enabled,
         CreatedAt = r.CreatedAt,
+        TenantId = r.TenantId,
+    };
+
+    private static object ToAbDto(AbTest t) => new
+    {
+        id = t.Id,
+        name = t.Name,
+        model_a_id = t.ModelAId,
+        model_b_id = t.ModelBId,
+        split_ratio = t.SplitRatio,
+        active = t.Active,
+        tenant_id = t.TenantId,
+        created_at = t.CreatedAt,
+    };
+
+    private static object ToTenantDto(Tenant t) => new
+    {
+        id = t.Id,
+        name = t.Name,
+        subdomain = t.Subdomain,
+        active = t.Active,
+        created_at = t.CreatedAt,
+        quota = t.Quota is null ? null : new
+        {
+            max_users = t.Quota.MaxUsers,
+            max_keys = t.Quota.MaxKeys,
+            max_models = t.Quota.MaxModels,
+        },
+    };
+
+    private static object ToAdapterDto(LoraAdapter a) => new
+    {
+        id = a.Id,
+        name = a.Name,
+        path = a.Path,
+        rank = a.Rank,
+        alpha = a.Alpha,
+        active = a.Active,
+        base_model_id = a.BaseModelId,
+        tenant_id = a.TenantId,
+        created_at = a.CreatedAt,
     };
 
     private static string HashPassword(string password) => PasswordHasher.Hash(password);

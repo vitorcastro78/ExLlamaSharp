@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "../AAA-EXTRA"
+		},
+		{
+			"path": "."
+		},
+		{
+			"path": "../ContextMemory"
+		}
+	],
+	"settings": {}
+}

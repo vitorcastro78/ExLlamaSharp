@@ -1,10 +1,10 @@
-﻿# Visual Studio 2025 + CUDA 12.8 - Incompatibilidade
+﻿# Visual Studio 2025 + CUDA 12.8 — Incompatibility
 
-## Problema
+## Problem
 
-O CUDA 12.8 **não suporta Visual Studio 2025**. Apenas versões 2017-2022 são oficialmente suportadas.
+CUDA 12.8 **does not support Visual Studio 2025**. Only versions 2017–2022 are officially supported.
 
-### Erro típico
+### Typical error
 
 ```
 C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\crt/host_config.h(170): 
@@ -12,104 +12,104 @@ fatal error C1189: #error:  -- unsupported Microsoft Visual Studio version!
 Only the versions between 2017 and 2022 (inclusive) are supported!
 ```
 
-Este erro ocorre quando o ExLlamaV3 Python package tenta compilar suas extensões CUDA em runtime (JIT compilation).
+This error occurs when the ExLlamaV3 Python package tries to compile its CUDA extensions at runtime (JIT compilation).
 
-## Impacto no ExLlamaSharp
+## Impact on ExLlamaSharp
 
-✅ **Servidor funciona normalmente** - O ExLlamaSharp Server usa backend nativo C++ (compilado previamente), não depende do ExLlamaV3 Python.
+✅ **Server works normally** — ExLlamaSharp Server uses a pre-compiled native C++ backend and does not depend on ExLlamaV3 Python.
 
-⚠️ **ExLlamaV3 Python não compila** - O package `exllamav3` do PyPI falha ao compilar extensões CUDA.
+⚠️ **ExLlamaV3 Python won't compile** — The `exllamav3` PyPI package fails to compile its CUDA extensions.
 
-## Soluções
+## Solutions
 
-### Opção 1: Usar backend nativo C++ ✅ (Implementado)
+### Option 1: Use native C++ backend ✅ (Implemented)
 
-O instalador agora é tolerante a falhas do ExLlamaV3:
+The installer is now fault-tolerant to ExLlamaV3 failures:
 
 ```powershell
 Install.ps1
-# PyTorch: ✅ Instalado
-# ExLlamaV3: ⚠️ Aviso se falhar (não é crítico)
-# Servidor: ✅ Funciona com backend nativo
+# PyTorch: ✅ Installed
+# ExLlamaV3: ⚠️ Warning if failed (not critical)
+# Server: ✅ Works with native backend
 ```
 
-**Vantagens:**
-- Sem alterações necessárias
-- Servidor funciona normalmente
-- Backend nativo é mais rápido
+**Advantages:**
+- No changes required
+- Server works normally
+- Native backend is faster
 
-### Opção 2: Instalar VS 2022 (Build Tools)
+### Option 2: Install VS 2022 Build Tools
 
-Se você precisar do ExLlamaV3 Python por algum motivo:
+If you need ExLlamaV3 Python for any reason:
 
 ```powershell
-# Baixar VS 2022 Build Tools
+# Download VS 2022 Build Tools
 winget install Microsoft.VisualStudio.2022.BuildTools
 
-# Ou instalar VS 2022 Community
+# Or install VS 2022 Community
 winget install Microsoft.VisualStudio.2022.Community
 ```
 
-**Nota**: CUDA 12.8 ainda pode não reconhecer VS 2022 como "suportado" dependendo da versão exata.
+**Note**: CUDA 12.8 may still not recognise VS 2022 as "supported" depending on the exact build.
 
-### Opção 3: Usar flag `-allow-unsupported-compiler`
+### Option 3: Use the `-allow-unsupported-compiler` flag
 
-Para forçar compilação com VS 2025 (não recomendado):
+To force compilation with VS 2025 (not recommended):
 
 ```python
 import os
-os.environ['TORCH_CUDA_ARCH_LIST'] = '8.9'  # Sua GPU
+os.environ['TORCH_CUDA_ARCH_LIST'] = '8.9'  # your GPU arch
 os.environ['NVCC_FLAGS'] = '-allow-unsupported-compiler'
 
-# Então importar exllamav3
+# Then import exllamav3
 from exllamav3 import Model
 ```
 
-**Avisos:**
-- Pode causar falhas em runtime
-- Comportamento indefinido
-- Use por sua conta e risco
+**Warnings:**
+- May cause runtime failures
+- Undefined behaviour
+- Use at your own risk
 
-## Configuração do Instalador
+## Installer configuration
 
-O `Install.ps1` atualizado:
+The updated `Install.ps1`:
 
 ```powershell
-# PyTorch (obrigatório) - sempre instalado
+# PyTorch (required) - always installed
 & pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 
-# ExLlamaV3 (opcional) - não falha se der erro
+# ExLlamaV3 (optional) - does not fail if there is an error
 & pip install exllamav3 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "ExLlamaV3 não instalado (servidor usa backend nativo C++)"
+    Write-Warning "ExLlamaV3 not installed (server uses native C++ backend)"
 }
 ```
 
-## Verificação
+## Verification
 
-Para verificar se o backend nativo está funcionando:
+To verify the native backend is working:
 
 ```powershell
-# Iniciar servidor
+# Start service
 Start-Service ExLlamaSharp
 
-# Verificar health
+# Check health
 Invoke-WebRequest http://localhost:14563/health
 
-# Verificar logs
+# Check logs
 Get-Content "C:\Program Files\ExLlamaSharp\logs\*.log" -Tail 50
 ```
 
-Você deve ver algo como:
+You should see something like:
 ```
 Using inference engine ExLlamaV3WorkerEngine (kind=Worker)
 Native DLL loaded: exllamasharp_native.dll
 ```
 
-## Conclusão
+## Conclusion
 
-✅ **ExLlamaSharp funciona perfeitamente com VS 2025**  
-⚠️ **ExLlamaV3 Python package não compila** (mas não é necessário)  
-🚀 **Backend nativo C++ é mais rápido e confiável**
+✅ **ExLlamaSharp works perfectly with VS 2025**  
+⚠️ **ExLlamaV3 Python package won't compile** (but it is not required)  
+🚀 **Native C++ backend is faster and more reliable**
 
-O problema do VS 2025 é irrelevante para o ExLlamaSharp porque usamos nosso próprio backend nativo compilado.
+The VS 2025 issue is irrelevant for ExLlamaSharp because we use our own pre-compiled native backend.

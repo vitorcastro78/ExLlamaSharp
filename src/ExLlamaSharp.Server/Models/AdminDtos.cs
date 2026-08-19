@@ -16,6 +16,12 @@ public sealed class SettingsDto
     [JsonPropertyName("tls_cert_path")]
     public string? TlsCertPath { get; set; }
 
+    [JsonPropertyName("tls_key_path")]
+    public string? TlsKeyPath { get; set; }
+
+    [JsonPropertyName("tls_cert_password")]
+    public string? TlsCertPassword { get; set; }
+
     [JsonPropertyName("max_num_seqs")]
     public int? MaxNumSeqs { get; set; }
 
@@ -69,6 +75,9 @@ public sealed class SettingsDto
 
     [JsonPropertyName("draft_k")]
     public int? DraftK { get; set; }
+
+    [JsonPropertyName("speculative_ngram_min")]
+    public int? SpeculativeNgramMin { get; set; }
 
     [JsonPropertyName("models_path")]
     public string? ModelsPath { get; set; }
@@ -193,4 +202,61 @@ public sealed class UserDto
 
     [JsonPropertyName("last_active")]
     public DateTime? LastActive { get; init; }
+}
+
+public sealed class AbTestRequest
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("model_a_id")]
+    public Guid ModelAId { get; set; }
+
+    [JsonPropertyName("model_b_id")]
+    public Guid ModelBId { get; set; }
+
+    [JsonPropertyName("split_ratio")]
+    public double? SplitRatio { get; set; }
+
+    [JsonPropertyName("active")]
+    public bool? Active { get; set; }
+}
+
+public sealed class AbVoteRequest
+{
+    [JsonPropertyName("id")]
+    public Guid Id { get; set; }
+
+    [JsonPropertyName("vote")]
+    public string? Vote { get; set; }
+}
+
+public sealed class TenantRequest
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("subdomain")]
+    public string? Subdomain { get; set; }
+}
+
+public sealed class AdapterRequest
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = string.Empty;
+
+    [JsonPropertyName("base_model_id")]
+    public Guid BaseModelId { get; set; }
+
+    [JsonPropertyName("rank")]
+    public int? Rank { get; set; }
+
+    [JsonPropertyName("alpha")]
+    public double? Alpha { get; set; }
 }

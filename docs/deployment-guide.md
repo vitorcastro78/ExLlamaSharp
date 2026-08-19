@@ -1,38 +1,38 @@
-﻿# ExLlamaSharp - Guia de Implantação
+﻿# ExLlamaSharp — Deployment Guide
 
-**Versão:** 2.0  
-**Audiência:** Administradores de TI, DevOps
+**Version:** 2.0  
+**Audience:** IT Administrators, DevOps
 
 ---
 
-## Pré-requisitos
+## Prerequisites
 
 ### Hardware
-- CPU x64, 8 GB RAM (16 GB+ recomendado)
-- NVIDIA GPU 6 GB+ VRAM para inferência
-- 50 GB+ disco (app + modelos)
+- x64 CPU, 8 GB RAM (16 GB+ recommended)
+- NVIDIA GPU 6 GB+ VRAM for inference
+- 50 GB+ disk (app + models)
 
 ### Software
-- Windows 10 20H1+ ou Windows 11
-- Python 3.10+ no PATH
-- Driver NVIDIA com CUDA 12.8+
-- Porta TCP 14563 livre
-- Administrador local para instalação
+- Windows 10 20H1+ or Windows 11
+- Python 3.10+ on PATH
+- NVIDIA driver with CUDA 12.8+
+- TCP port 14563 available
+- Local administrator for installation
 
-### Dependências (instalador)
-- Visual C++ Redistributable 2022 x64 (embutido no Setup)
-- .NET runtime embutido (self-contained)
-- PyTorch CUDA 12.8 no venv (download ~2–3 GB durante Install.ps1)
-- ExLlamaV3 `.pyd` + deps + Python/VC (embutidos no Setup)
+### Dependencies (installer)
+- Visual C++ Redistributable 2022 x64 (bundled in Setup)
+- .NET runtime bundled (self-contained)
+- PyTorch CUDA 12.8 in venv (downloaded ~2–3 GB during Install.ps1)
+- ExLlamaV3 `.pyd` + deps + Python/VC (bundled in Setup)
 
 ---
 
-## Distribuição
+## Distribution
 
-| Pacote | Arquivo | Notas |
-|--------|---------|--------|
-| **Recomendado** | `ExLlamaSharp-Setup-win-x64.exe` | App + ExLlamaV3 `.pyd` + deps + Python/VC; PyTorch descarrega na instalação |
-| Slim | `Build-Installer.ps1 -SkipBundleWheels` | Só a app; GPU fica para depois |
+| Package | File | Notes |
+|---------|------|-------|
+| **Recommended** | `ExLlamaSharp-Setup-win-x64.exe` | App + ExLlamaV3 `.pyd` + deps + Python/VC; PyTorch downloads on install |
+| Slim | `Build-Installer.ps1 -SkipBundleWheels` | App only; GPU stack installed later |
 
 Build:
 
@@ -43,22 +43,22 @@ powershell -ExecutionPolicy Bypass -File packaging\Build-Installer.ps1
 
 ---
 
-## Instalação
+## Installation
 
-### Interativa
+### Interactive
 
-1. Extrair o ZIP
-2. Executar `Install.ps1` ou `Install.bat` como Admin
-3. Aguardar PyTorch
-4. Abrir http://localhost:14563
+1. Extract the ZIP
+2. Run `Install.ps1` or `Install.bat` as Administrator
+3. Wait for PyTorch download
+4. Open http://localhost:14563
 
-### Não interativa / remota
+### Unattended / Remote
 
 ```powershell
-# No host (Admin)
+# On host (Admin)
 powershell -NoProfile -ExecutionPolicy Bypass -File Install.ps1 -Unattended
 
-# Remoto (exemplo)
+# Remote example
 $servers = @("GPU-01", "GPU-02")
 $zip = "\\fileserver\Software\ExLlamaSharp\ExLlamaSharp-Setup-win-x64.zip"
 foreach ($s in $servers) {
@@ -71,7 +71,7 @@ foreach ($s in $servers) {
 }
 ```
 
-### Opções
+### Options
 
 ```powershell
 Install.ps1 -SkipPyTorch
@@ -81,14 +81,14 @@ Install.ps1 -Unattended
 
 ---
 
-## Pós-instalação
+## Post-installation
 
-| Item | Local |
-|------|--------|
+| Item | Location |
+|------|----------|
 | App | `C:\Program Files\ExLlamaSharp\` |
 | venv / PyTorch | `C:\Program Files\ExLlamaSharp\venv\` |
-| Dados / modelos / logs | `%ProgramData%\ExLlamaSharp\` |
-| Serviço | `ExLlamaSharp` (Automatic) |
+| Data / models / logs | `%ProgramData%\ExLlamaSharp\` |
+| Service | `ExLlamaSharp` (Automatic) |
 | UI | http://localhost:14563 |
 
 ```powershell
@@ -96,7 +96,7 @@ Get-Service ExLlamaSharp
 Invoke-WebRequest http://localhost:14563/health
 ```
 
-### Reparo GPU
+### GPU repair
 
 ```powershell
 & "C:\Program Files\ExLlamaSharp\Setup-Exl3Python.bat"
@@ -104,24 +104,24 @@ Invoke-WebRequest http://localhost:14563/health
 
 ---
 
-## Desinstalação
+## Uninstall
 
 ```powershell
-# No pacote ou em Program Files\ExLlamaSharp\scripts
+# From the package or Program Files\ExLlamaSharp\scripts
 .\Uninstall.bat
-# ou
-powershell -File Uninstall.ps1 -RemoveData   # também apaga %ProgramData%
+# or
+powershell -File Uninstall.ps1 -RemoveData   # also removes %ProgramData%
 ```
 
 ---
 
 ## Troubleshooting
 
-| Sintoma | Ação |
-|---------|------|
-| Porta 14563 em uso | Parar serviço / processo antigo; `Cleanup-BrokenInstall.ps1` |
-| PyTorch falhou | `Setup-Exl3Python.bat` |
-| exllamav3 Python não compila (VS 2025) | Ver [vs2025-cuda-issue.md](vs2025-cuda-issue.md) — backend nativo OK |
-| Serviço não sobe | Logs em `%ProgramData%\ExLlamaSharp\logs\` |
+| Symptom | Action |
+|---------|--------|
+| Port 14563 in use | Stop old service/process; run `Cleanup-BrokenInstall.ps1` |
+| PyTorch failed | Run `Setup-Exl3Python.bat` |
+| exllamav3 Python won't compile (VS 2025) | See [vs2025-cuda-issue.md](vs2025-cuda-issue.md) — native backend works fine |
+| Service won't start | Logs at `%ProgramData%\ExLlamaSharp\logs\` |
 
-Mais: [INSTALL.md](INSTALL.md) · [packaging/README.md](../packaging/README.md)
+More: [INSTALL.md](INSTALL.md) · [packaging/README.md](../packaging/README.md)

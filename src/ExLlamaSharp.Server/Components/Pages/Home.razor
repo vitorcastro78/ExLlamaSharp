@@ -82,7 +82,7 @@
         <div class="card-body">
             <h5 class="card-title">Live metrics (SignalR)</h5>
             <p class="text-muted small mb-0">
-                Connect to <code>/hubs/dashboard</code> — broadcasts should be throttled (≈1–2s) via <code>DashboardHub</code>.
+                Live TPS @_hubTps.ToString("0.0") · waiting @_hubWait · running @_hubRun (SignalR <code>/hubs/dashboard</code>).
             </p>
         </div>
     </div>
@@ -107,6 +107,10 @@
     private int _jobsWaiting;
     private int _jobsRunning;
     private string _vramLabel = "—";
+
+    private double _hubTps;
+    private int _hubWait;
+    private int _hubRun;
 
     protected override async Task OnInitializedAsync()
     {
@@ -210,6 +214,9 @@
                     _tps = m.TokensPerSecond;
                     _jobsWaiting = (int)m.NumJobsWaiting;
                     _jobsRunning = (int)m.NumJobsRunning;
+                    _hubTps = m.TokensPerSecond;
+                    _hubWait = (int)m.NumJobsWaiting;
+                    _hubRun = (int)m.NumJobsRunning;
                 }
                 catch { }
             }

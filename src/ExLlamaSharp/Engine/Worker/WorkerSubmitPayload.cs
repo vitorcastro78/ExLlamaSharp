@@ -7,32 +7,39 @@ internal static class WorkerSubmitPayload
     public static object FromRequest(CompletionRequest request)
     {
         var stops = BuildStopList(request);
+        object? messages = null;
         if (request.Messages is { Count: > 0 })
         {
-            return new
+            messages = request.Messages.Select(m => new
             {
-                cmd = "submit",
-                messages = request.Messages.Select(m => new
-                {
-                    role = RoleWire(m.Role),
-                    content = m.Content ?? "",
-                }),
-                max_new_tokens = request.MaxNewTokens,
-                temperature = request.Temperature,
-                top_p = request.TopP,
-                top_k = request.TopK,
-                stop = stops,
-            };
+                role = RoleWire(m.Role),
+                content = ContentWire(m),
+                tool_call_id = m.ToolCallId,
+                name = m.Name,
+            }).ToList();
         }
 
         return new
         {
             cmd = "submit",
+            messages,
             prompt = request.Prompt,
             max_new_tokens = request.MaxNewTokens,
             temperature = request.Temperature,
             top_p = request.TopP,
             top_k = request.TopK,
+            min_p = request.MinP,
+            presence_penalty = request.PresencePenalty,
+            frequency_penalty = request.FrequencyPenalty,
+            seed = request.Seed,
+            logit_bias = request.LogitBias,
+            logprobs = request.Logprobs,
+            top_logprobs = request.TopLogprobs,
+            json_schema = request.JsonSchema,
+            tools = request.ToolsJson,
+            tool_choice = request.ToolChoice,
+            loras = request.LoraPaths,
+            image_urls = request.ImageUrls,
             stop = stops,
         };
     }
@@ -45,6 +52,21 @@ internal static class WorkerSubmitPayload
         ChatRole.Tool => "tool",
         _ => "user",
     };
+
+    private static object ContentWire(ChatMessage m)
+    {
+        if (m.Parts is { Count: > 0 })
+        {
+            return m.Parts.Select(p => (object)new
+            {
+                type = p.Type,
+                text = p.Text,
+                image_url = p.ImageUrl is null ? null : new { url = p.ImageUrl },
+            }).ToList();
+        }
+
+        return m.Content ?? "";
+    }
 
     private static List<object> BuildStopList(CompletionRequest request)
     {

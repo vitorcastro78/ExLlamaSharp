@@ -75,9 +75,12 @@ public sealed class PythonModelTools
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
 
         var python = ResolvePython();
+        var work = Path.Combine(Path.GetTempPath(), "exl3-work-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(work);
+        var bitsStr = bits.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var args =
-            $"-m exllamasharp_tools.convert --input \"{inputPath}\" --output \"{outputPath}\" " +
-            $"--mode {QuantizationModes.ToWireName(mode)} --bits {bits.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+            $"-m exllamav3.conversion.convert_model -i \"{inputPath}\" -o \"{outputPath}\" -w \"{work}\" -b {bitsStr}";
+        _ = mode;
 
         return new ProcessStartInfo
         {
@@ -125,13 +128,13 @@ print(snapshot_download(repo_id=repo, local_dir=dest, revision=rev, token=tok or
     }
 
     /// <summary>
-    /// Starts the process. Stub default: does not wait for completion; caller owns disposal.
+    /// Starts a Python tool process without waiting for completion; caller owns disposal.
     /// Returns null if the OS cannot start the process.
     /// </summary>
-    public Process? StartStub(ProcessStartInfo startInfo)
+    public Process? StartProcess(ProcessStartInfo startInfo)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
-        _logger.LogInformation("Python stub spawn: {File} {Args}", startInfo.FileName, startInfo.Arguments);
+        _logger.LogInformation("Starting Python tool process: {File} {Args}", startInfo.FileName, startInfo.Arguments);
         try
         {
             return Process.Start(startInfo);
@@ -143,7 +146,7 @@ print(snapshot_download(repo_id=repo, local_dir=dest, revision=rev, token=tok or
         }
     }
 
-    public async Task<(int ExitCode, string StdOut, string StdErr)> RunStubAsync(
+    public async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
         ProcessStartInfo startInfo,
         CancellationToken cancellationToken = default)
     {

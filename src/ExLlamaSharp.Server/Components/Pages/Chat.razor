@@ -21,9 +21,19 @@
     <div class="chat-input">
         <input class="form-control" placeholder="Ask something…" @bind="_input" @bind:event="oninput"
                @onkeydown="OnKey" disabled="@_streaming" />
+        <InputFile OnChange="OnImage" accept="image/*" class="form-control" style="max-width:14rem" />
         <button class="btn btn-primary" disabled="@_streaming" @onclick="SendAsync">Send</button>
+        @if (_canRetry)
+        {
+            <button class="btn btn-outline-secondary" disabled="@_streaming" @onclick="RetryLastAsync">Retry</button>
+        }
     </div>
 </div>
+
+@if (!string.IsNullOrEmpty(_pendingImage))
+{
+    <div class="alert-soft mt-2">Image attached — will send as <code>image_url</code>.</div>
+}
 
 @if (!string.IsNullOrEmpty(_error))
 {
@@ -38,6 +48,10 @@
     private string _input = "";
     private bool _streaming;
     private string? _error;
+    private bool _canRetry;
+    private string? _lastUserText;
+    private string? _pendingImage;
+    private Guid? _conversationId;
     private bool _modelReady;
     private string _modelStatus = "Checking model…";
     private ElementReference _scroll;
@@ -75,6 +89,26 @@
         }
     }
 
+    private async Task OnImage(InputFileChangeEventArgs e)
+    {
+        var file = e.File;
+        await using var ms = new MemoryStream();
+        await file.OpenReadStream(8 * 1024 * 1024).CopyToAsync(ms);
+        var mime = string.IsNullOrWhiteSpace(file.ContentType) ? "image/png" : file.ContentType;
+        _pendingImage = $"data:{mime};base64,{Convert.ToBase64String(ms.ToArray())}";
+    }
+
+    private async Task RetryLastAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_lastUserText) || _streaming)
+        {
+            return;
+        }
+
+        _input = _lastUserText;
+        await SendAsync();
+    }
+
     private async Task SendAsync()
     {
         if (string.IsNullOrWhiteSpace(_input) || _streaming)
@@ -83,39 +117,67 @@
         }
 
         _error = null;
+        _canRetry = false;
         RefreshModelStatus();
         var userText = _input.Trim();
+        _lastUserText = userText;
         _input = "";
         _messages.Add(new UiMsg("user", userText));
         var assistant = new UiMsg("assistant", "");
         _messages.Add(assistant);
         _streaming = true;
+        object content = userText;
+        if (!string.IsNullOrWhiteSpace(_pendingImage))
+        {
+            content = new object[]
+            {
+                new { type = "text", text = userText },
+                new { type = "image_url", image_url = new { url = _pendingImage } },
+            };
+            _pendingImage = null;
+        }
 
         try
         {
             var client = HttpClientFactory.CreateClient("local-api");
             client.BaseAddress ??= new Uri(Nav.BaseUri);
-
-            var payload = new
+            HttpResponseMessage? res = null;
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                model = Engine.LoadedModelId?.ToString() ?? "default",
-                stream = true,
-                messages = new[]
+                var payload = new Dictionary<string, object?>
                 {
-                    new { role = "user", content = userText },
-                },
-            };
+                    ["model"] = Engine.LoadedModelId?.ToString() ?? "default",
+                    ["stream"] = true,
+                    ["conversation_id"] = _conversationId,
+                    ["messages"] = new[] { new { role = "user", content } },
+                };
+                using var req = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
+                {
+                    Content = JsonContent.Create(payload),
+                };
+                res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                if ((int)res.StatusCode is 429 or 503 && attempt < 2)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)));
+                    continue;
+                }
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, "v1/chat/completions")
+                break;
+            }
+
+            if (res is null)
             {
-                Content = JsonContent.Create(payload),
-            };
+                assistant.Text = "";
+                _error = "No response from API.";
+                _canRetry = true;
+                return;
+            }
 
-            using var res = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
             if (!res.IsSuccessStatusCode)
             {
                 var body = await res.Content.ReadAsStringAsync();
                 assistant.Text = $"API {(int)res.StatusCode}: {(string.IsNullOrWhiteSpace(body) ? res.ReasonPhrase : body)}";
+                _canRetry = (int)res.StatusCode is 429 or 503;
                 if ((int)res.StatusCode == 401)
                 {
                     _error = "Unauthorized — sign in on Login or check API Keys. The playground should send the admin key automatically.";
@@ -123,6 +185,10 @@
                 else if (!_modelReady)
                 {
                     _error = "Load a model on the Models page first.";
+                }
+                else
+                {
+                    _error = assistant.Text;
                 }
 
                 return;
@@ -152,13 +218,19 @@
                 try
                 {
                     using var doc = System.Text.Json.JsonDocument.Parse(data);
+                    if (doc.RootElement.TryGetProperty("conversation_id", out var convEl)
+                        && Guid.TryParse(convEl.GetString(), out var convId))
+                    {
+                        _conversationId = convId;
+                    }
+
                     if (doc.RootElement.TryGetProperty("choices", out var choices)
                         && choices.GetArrayLength() > 0)
                     {
                         var delta = choices[0].GetProperty("delta");
-                        if (delta.TryGetProperty("content", out var content))
+                        if (delta.TryGetProperty("content", out var c))
                         {
-                            assistant.Text += content.GetString() ?? "";
+                            assistant.Text += c.GetString() ?? "";
                             await InvokeAsync(StateHasChanged);
                         }
                     }
@@ -176,8 +248,9 @@
         }
         catch (Exception ex)
         {
-            assistant.Text = $"[offline stub] {userText}";
+            assistant.Text = "";
             _error = $"Stream failed: {ex.Message}";
+            _canRetry = true;
         }
         finally
         {

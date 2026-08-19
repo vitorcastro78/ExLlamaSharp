@@ -3,7 +3,7 @@ namespace ExLlamaSharp.Engine;
 /// <summary>
 /// Parameters for a text completion / generation job.
 /// </summary>
-public sealed class CompletionRequest
+public sealed record CompletionRequest
 {
     /// <summary>Raw prompt text (already template-formatted if chat).</summary>
     public required string Prompt { get; init; }
@@ -34,6 +34,29 @@ public sealed class CompletionRequest
     /// </summary>
     public IReadOnlyList<ChatMessage>? Messages { get; init; }
 
-    /// <summary>Optional correlation id for cancel / logging.</summary>
     public Guid? JobId { get; init; }
+
+    public float MinP { get; init; }
+
+    public float PresencePenalty { get; init; }
+
+    public float FrequencyPenalty { get; init; }
+
+    public long? Seed { get; init; }
+
+    public IReadOnlyDictionary<int, float>? LogitBias { get; init; }
+
+    public bool Logprobs { get; init; }
+
+    public int TopLogprobs { get; init; }
+
+    public string? JsonSchema { get; init; }
+
+    public string? ToolsJson { get; init; }
+
+    public string? ToolChoice { get; init; }
+
+    public IReadOnlyList<string>? LoraPaths { get; init; }
+
+    public IReadOnlyList<string>? ImageUrls { get; init; }
 }

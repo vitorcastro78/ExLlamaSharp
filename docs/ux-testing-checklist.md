@@ -11,7 +11,7 @@ Run with a non-technical admin before release.
 
 ## Models
 - [ ] Library cards filter by VRAM
-- [ ] Download / import flow shows progress (or clear stub message)
+- [ ] Download / import flow shows progress (real EXL3 convert / HF pull)
 - [ ] Activate model without editing config files
 
 ## Team & keys

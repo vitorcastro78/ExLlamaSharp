@@ -1,35 +1,35 @@
 ﻿# Packaging — ExLlamaSharp
 
-## Instalador recomendado (EXE)
+## Recommended installer (EXE)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\Build-Installer.ps1
-# Resultado: publish\ExLlamaSharp-Setup-win-x64.exe
-# Inclui wheel ExLlamaV3 com .pyd, deps, Python 3.12 e VC++. PyTorch descarrega na instalação.
+# Output: publish\ExLlamaSharp-Setup-win-x64.exe
+# Includes ExLlamaV3 wheel with .pyd, deps, Python 3.12 and VC++. PyTorch downloads on install.
 ```
 
-Duplo clique no EXE (UAC Admin). O runtime GPU vai dentro do Setup — não há download extra do PyPI.
+Double-click the EXE (UAC Admin). The GPU runtime is bundled in the Setup — no extra PyPI download.
 
-## Build só da app (sem wheels)
+## App-only build (no wheels)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\Build-Installer.ps1 -SkipBundleWheels
 ```
 
-## Scripts neste diretório
+## Scripts in this directory
 
-| Arquivo | Uso |
-|---------|-----|
-| `Build-Installer.ps1` | Gera o Setup.exe (bundle GPU por omissão) |
-| `Install-ExLlamaSharp.ps1` | Instalador único (copiado como `Install.ps1`) |
-| `Install.bat` | Launcher Admin → `Install.ps1` |
-| `Uninstall.ps1` / `Uninstall.bat` | Desinstalação |
-| `Setup-Exl3Python.ps1` / `.bat` | Reparo do venv (usa `offline-wheels` se existirem) |
-| `Repair-Exl3Ext.ps1` | Reinstala só o `.pyd` CUDA |
-| `Download-OfflineWheels.ps1` | Baixa wheels + Python/VC para o bundle |
-| `Download-DemoModel.ps1` | Modelo demo EXL3 |
-| `Check-Requirements.ps1` | Pré-checagem |
-| `Cleanup-BrokenInstall.ps1` | Limpa serviço/pastas quebrados |
-| `build-native-cuda.ps1` / `build-native-stub.ps1` | DLL nativa |
+| File | Purpose |
+|------|---------|
+| `Build-Installer.ps1` | Generates Setup.exe (GPU bundle by default) |
+| `Install-ExLlamaSharp.ps1` | Standalone installer (copied as `Install.ps1`) |
+| `Install.bat` | Admin launcher → `Install.ps1` |
+| `Uninstall.ps1` / `Uninstall.bat` | Uninstallation |
+| `Setup-Exl3Python.ps1` / `.bat` | venv repair (uses `offline-wheels` if present) |
+| `Repair-Exl3Ext.ps1` | Reinstalls only the CUDA `.pyd` |
+| `Download-OfflineWheels.ps1` | Downloads wheels + Python/VC for the bundle |
+| `Download-DemoModel.ps1` | Downloads a demo EXL3 model |
+| `Check-Requirements.ps1` | Pre-installation requirements check |
+| `Cleanup-BrokenInstall.ps1` | Cleans up broken service/directories |
+| `build-native-cuda.ps1` / `build-native-stub.ps1` | Builds the native DLL |
 
-Documentação: [docs/INSTALL.md](../docs/INSTALL.md)
+Documentation: [docs/INSTALL.md](../docs/INSTALL.md)

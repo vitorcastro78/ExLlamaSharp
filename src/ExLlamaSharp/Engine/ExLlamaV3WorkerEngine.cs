@@ -84,6 +84,12 @@ public sealed class ExLlamaV3WorkerEngine : IInferenceEngine
             max_num_tokens = maxTokens,
             max_batch_size = maxSeqs,
             max_chunk_size = maxChunk,
+            tensor_p = _options.TensorParallel,
+            cuda_visible_devices = _options.CudaVisibleDevices,
+            gpu_memory_utilization = _options.GpuMemoryUtilization,
+            draft_path = _options.DraftModelPath,
+            num_draft_tokens = _options.NumDraftTokens,
+            ngram_match_min = _options.NgramMatchMin,
         }, cancellationToken).ConfigureAwait(false);
 
         if (!resp.GetProperty("ok").GetBoolean())

@@ -9,6 +9,8 @@ public sealed class AppSettings
     public int Port { get; set; } = 14563;
     public string Cors { get; set; } = "*";
     public string? TlsCertPath { get; set; }
+    public string? TlsKeyPath { get; set; }
+    public string? TlsCertPassword { get; set; }
 
     public int MaxNumSeqs { get; set; } = 256;
     public int MaxChunkSize { get; set; } = 2048;
@@ -35,6 +37,8 @@ public sealed class AppSettings
     public bool SpeculativeEnabled { get; set; }
     public Guid? DraftModelId { get; set; }
     public int DraftK { get; set; } = 5;
+    /// <summary>N-gram speculative match minimum; 0 disables. Used when no draft model is set.</summary>
+    public int SpeculativeNgramMin { get; set; }
 
     public string ModelsPath { get; set; } = string.Empty;
 }

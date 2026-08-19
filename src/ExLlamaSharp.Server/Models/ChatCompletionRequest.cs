@@ -61,6 +61,12 @@ public sealed class ChatCompletionRequest
 
     [JsonPropertyName("tool_choice")]
     public JsonElement? ToolChoice { get; set; }
+
+    [JsonPropertyName("top_logprobs")]
+    public int? TopLogprobs { get; set; }
+
+    [JsonPropertyName("conversation_id")]
+    public Guid? ConversationId { get; set; }
 }
 
 public sealed class ChatCompletionMessage

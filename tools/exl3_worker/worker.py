@@ -142,6 +142,12 @@ class WorkerState:
         self.sanitizers: dict[Any, _StreamSanitizer] = {}
         self.prompt_lens: dict[Any, int] = {}
         self.t0: dict[Any, float] = {}
+        self.loras: dict[str, Any] = {}
+        self.vision_model = None
+        self.draft_model = None
+        self.draft_cache = None
+        self.num_draft_tokens: int = 0
+        self.ngram_match_min: int = 0
 
     @property
     def loaded(self) -> bool:
@@ -166,6 +172,25 @@ def _unload() -> None:
     STATE.sanitizers.clear()
     STATE.prompt_lens.clear()
     STATE.t0.clear()
+    for lora in list(STATE.loras.values()):
+        try:
+            lora.unload()
+        except Exception:
+            pass
+    STATE.loras.clear()
+    if STATE.vision_model is not None:
+        try:
+            STATE.vision_model.unload()
+        except Exception:
+            pass
+    STATE.vision_model = None
+    if STATE.draft_model is not None:
+        try:
+            STATE.draft_model.unload()
+        except Exception:
+            pass
+    STATE.draft_model = None
+    STATE.draft_cache = None
     if STATE.model is not None:
         try:
             STATE.model.unload()
@@ -206,9 +231,18 @@ def _load(
     max_num_tokens: int = 8192,
     max_batch_size: int = 256,
     max_chunk_size: int = 2048,
+    tensor_p: bool = False,
+    cuda_visible_devices: str | None = None,
+    gpu_memory_utilization: float = 0.90,
+    draft_path: str | None = None,
+    num_draft_tokens: int = 0,
+    ngram_match_min: int = 0,
 ) -> None:
     _preload_torch_dlls()
     from exllamav3 import Config, Model, Cache, Tokenizer, Generator
+
+    if cuda_visible_devices:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
 
     _unload()
     path = str(Path(path).resolve())
@@ -218,25 +252,73 @@ def _load(
     max_num_tokens = max(256, int(max_num_tokens))
     max_batch_size = max(1, int(max_batch_size))
     max_chunk_size = max(1, int(max_chunk_size))
+    num_draft_tokens = max(0, int(num_draft_tokens or 0))
+    ngram_match_min = max(0, int(ngram_match_min or 0))
 
     _log(
         f"Loading EXL3 model from {path} "
         f"(max_num_tokens={max_num_tokens} max_batch_size={max_batch_size} "
-        f"max_chunk_size={max_chunk_size})"
+        f"max_chunk_size={max_chunk_size} tensor_p={tensor_p})"
     )
     t0 = time.perf_counter()
     config = Config.from_directory(path)
     model = Model.from_config(config)
     cache = Cache(model, max_num_tokens=max_num_tokens)
-    model.load()
+    load_kwargs: dict[str, Any] = {}
+    if tensor_p:
+        load_kwargs["tensor_p"] = True
+        try:
+            import torch
+
+            n = torch.cuda.device_count()
+            if n > 1:
+                per = max(1.0, float(gpu_memory_utilization) * 24)
+                load_kwargs["use_per_device"] = [per] * n
+        except Exception as ex:
+            _log(f"tensor_p device map skipped: {ex}")
+    model.load(**load_kwargs)
     tokenizer = Tokenizer.from_config(config)
-    generator = Generator(
+
+    vision_model = None
+    try:
+        vision_model = Model.from_config(config, component="vision")
+        vision_model.load()
+        _log("vision component loaded")
+    except Exception as ex:
+        vision_model = None
+        _log(f"no vision component: {ex}")
+
+    draft_model = None
+    draft_cache = None
+    if draft_path:
+        dpath = str(Path(draft_path).resolve())
+        if not Path(dpath).is_dir():
+            raise FileNotFoundError(f"Draft model directory not found: {dpath}")
+        dcfg = Config.from_directory(dpath)
+        draft_model = Model.from_config(dcfg)
+        draft_cache = Cache(draft_model, max_num_tokens=max_num_tokens)
+        draft_model.load()
+        _log(f"draft model loaded from {dpath}")
+
+    gen_kwargs: dict[str, Any] = dict(
         model=model,
         cache=cache,
         tokenizer=tokenizer,
         max_batch_size=max_batch_size,
         max_chunk_size=max_chunk_size,
     )
+    if draft_model is not None and draft_cache is not None:
+        gen_kwargs["draft_model"] = draft_model
+        gen_kwargs["draft_cache"] = draft_cache
+        gen_kwargs["num_draft_tokens"] = min(max(num_draft_tokens, 1), 8)
+    elif ngram_match_min > 0:
+        gen_kwargs["ngram_match_min"] = ngram_match_min
+
+    try:
+        generator = Generator(**gen_kwargs)
+    except TypeError:
+        gen_kwargs.pop("ngram_match_min", None)
+        generator = Generator(**{k: v for k, v in gen_kwargs.items() if k != "num_draft_tokens" or draft_model})
 
     STATE.config = config
     STATE.model = model
@@ -244,6 +326,11 @@ def _load(
     STATE.tokenizer = tokenizer
     STATE.generator = generator
     STATE.model_path = path
+    STATE.vision_model = vision_model
+    STATE.draft_model = draft_model
+    STATE.draft_cache = draft_cache
+    STATE.num_draft_tokens = num_draft_tokens
+    STATE.ngram_match_min = ngram_match_min
     STATE.max_num_tokens = max_num_tokens
     STATE.max_batch_size = max_batch_size
     STATE.max_chunk_size = max_chunk_size
@@ -251,18 +338,39 @@ def _load(
     _log(f"Loaded in {time.perf_counter() - t0:.2f}s")
 
 
-def _make_sampler(temperature: float, top_p: float, top_k: int = 0):
+def _make_sampler(msg: dict[str, Any]):
     from exllamav3.generator.sampler import ComboSampler
 
-    temp = float(temperature)
-    if temp <= 0:
-        return ComboSampler(temperature=0.0, top_k=1, top_p=1.0)
-    return ComboSampler(
-        temperature=temp,
-        top_p=float(top_p) if top_p > 0 else 1.0,
-        top_k=int(top_k) if top_k else 0,
-        min_p=0.0,
+    temp = float(msg.get("temperature", 0.7) or 0.7)
+    top_p = float(msg.get("top_p", 0.9) or 0.9)
+    top_k = int(msg.get("top_k") or 0)
+    min_p = float(msg.get("min_p") or 0.0)
+    kwargs: dict[str, Any] = dict(
+        temperature=0.0 if temp <= 0 else temp,
+        top_k=1 if temp <= 0 else (top_k if top_k else 0),
+        top_p=1.0 if temp <= 0 else (top_p if top_p > 0 else 1.0),
+        min_p=min_p,
+        pres_p=float(msg.get("presence_penalty") or 0),
+        freq_p=float(msg.get("frequency_penalty") or 0),
     )
+    bias = msg.get("logit_bias")
+    if isinstance(bias, dict) and bias:
+        kwargs["logit_bias"] = {int(k): float(v) for k, v in bias.items()}
+    try:
+        return ComboSampler(**kwargs)
+    except TypeError:
+        kwargs.pop("logit_bias", None)
+        kwargs.pop("pres_p", None)
+        kwargs.pop("freq_p", None)
+        kwargs.pop("min_p", None)
+        try:
+            return ComboSampler(**kwargs)
+        except TypeError:
+            return ComboSampler(
+                temperature=kwargs.get("temperature", 0.7),
+                top_p=kwargs.get("top_p", 0.9),
+                top_k=kwargs.get("top_k", 0),
+            )
 
 
 def _stop_conditions(stop: Any) -> list:
@@ -433,20 +541,134 @@ def _prompt_len(ids: Any) -> int:
         return 0
 
 
+def _ensure_loras(paths: Any) -> None:
+    if not paths or STATE.model is None:
+        return
+    from exllamav3.model.lora import LoRA
+
+    wanted = [str(p) for p in paths if p]
+    for path in wanted:
+        key = str(Path(path).resolve())
+        if key in STATE.loras:
+            continue
+        STATE.loras[key] = LoRA.from_directory(STATE.model, key, lora_scaling=1.0)
+        _log(f"LoRA loaded {key}")
+    for key in list(STATE.loras):
+        if key not in {str(Path(p).resolve()) for p in wanted}:
+            try:
+                STATE.loras[key].unload()
+            except Exception:
+                pass
+            STATE.loras.pop(key, None)
+
+
+def _collect_image_urls(msg: dict[str, Any]) -> list[str]:
+    urls: list[str] = []
+    raw = msg.get("image_urls")
+    if isinstance(raw, list):
+        urls.extend(str(u) for u in raw if u)
+    for m in msg.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if (part.get("type") or "") != "image_url":
+                    continue
+                iu = part.get("image_url")
+                if isinstance(iu, dict) and iu.get("url"):
+                    urls.append(str(iu["url"]))
+                elif isinstance(iu, str):
+                    urls.append(iu)
+    return urls
+
+
+def _load_pil_image(url: str):
+    from PIL import Image
+    import io
+    import base64
+    import urllib.request
+
+    if url.startswith("data:"):
+        header, _, b64 = url.partition(",")
+        raw = base64.b64decode(b64)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if url.startswith("http://") or url.startswith("https://"):
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            return Image.open(io.BytesIO(resp.read())).convert("RGB")
+    path = Path(url)
+    if path.is_file():
+        return Image.open(path).convert("RGB")
+    raise FileNotFoundError(f"image_url not found: {url[:80]}")
+
+
+def _vision_embeddings(urls: list[str]) -> list:
+    if not urls:
+        return []
+    if STATE.vision_model is None:
+        raise RuntimeError("This model has no vision tower; image_url is not supported.")
+    embeddings = []
+    for url in urls:
+        image = _load_pil_image(url)
+        embeddings.append(STATE.vision_model.get_image_embeddings(STATE.tokenizer, image))
+    return embeddings
+
+
+def _build_filters(msg: dict[str, Any]) -> list:
+    filters = []
+    schema = msg.get("json_schema")
+    tools = msg.get("tools")
+    if tools and not schema:
+        schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "arguments": {"type": "object"},
+            },
+            "required": ["name", "arguments"],
+        }
+        names = []
+        if isinstance(tools, list):
+            for t in tools:
+                if isinstance(t, dict):
+                    fn = t.get("function") or t
+                    if isinstance(fn, dict) and fn.get("name"):
+                        names.append(str(fn["name"]))
+        if names:
+            schema["properties"]["name"] = {"type": "string", "enum": names}
+    if schema:
+        from exllamav3.generator.filter.llguidance import LLGuidanceFilter
+
+        filters.append(LLGuidanceFilter(STATE.tokenizer, json_schema=schema, eos_after_completed=True))
+    return filters
+
+
 def _enqueue(req_id: Any, prompt: str, msg: dict[str, Any]) -> None:
     from exllamav3 import Job
 
     if not STATE.loaded or STATE.generator is None or STATE.tokenizer is None:
         raise RuntimeError("No model loaded")
 
-    sampler = _make_sampler(
-        float(msg.get("temperature", 0.7)),
-        float(msg.get("top_p", 0.9)),
-        int(msg.get("top_k") or 0),
-    )
+    image_urls = _collect_image_urls(msg)
+    if image_urls and (STATE.draft_model is not None or STATE.ngram_match_min > 0):
+        raise RuntimeError("Speculative decoding cannot be combined with image_url (vision).")
+
+    _ensure_loras(msg.get("loras"))
+    embeddings = _vision_embeddings(image_urls)
+    sampler = _make_sampler(msg)
     stops = _stop_conditions(msg.get("stop"))
-    input_ids = STATE.tokenizer.encode(prompt, encode_special_tokens=True)
+    encode_kwargs: dict[str, Any] = dict(encode_special_tokens=True)
+    if embeddings:
+        encode_kwargs["embeddings"] = embeddings
+    try:
+        input_ids = STATE.tokenizer.encode(prompt, **encode_kwargs)
+    except TypeError:
+        input_ids = STATE.tokenizer.encode(prompt, encode_special_tokens=True)
     n_prompt = _prompt_len(input_ids)
+    want_logprobs = bool(msg.get("logprobs"))
+    top_logprobs = int(msg.get("top_logprobs") or 0)
     kwargs = dict(
         input_ids=input_ids,
         max_new_tokens=int(msg.get("max_new_tokens") or 256),
@@ -454,11 +676,28 @@ def _enqueue(req_id: Any, prompt: str, msg: dict[str, Any]) -> None:
         stop_conditions=stops or None,
         decode_special_tokens=False,
         identifier=req_id,
+        return_probs=want_logprobs,
+        return_top_tokens=max(top_logprobs, 5 if want_logprobs else 0),
     )
+    if embeddings:
+        kwargs["embeddings"] = embeddings
+    filters = _build_filters(msg)
+    if filters:
+        kwargs["filters"] = filters
+    if msg.get("seed") is not None:
+        kwargs["seed"] = int(msg["seed"])
     try:
         job = Job(**kwargs, stop_on_loop=(16, 3))
     except TypeError:
-        job = Job(**kwargs)
+        kwargs.pop("filters", None)
+        kwargs.pop("embeddings", None)
+        kwargs.pop("return_probs", None)
+        kwargs.pop("return_top_tokens", None)
+        kwargs.pop("seed", None)
+        try:
+            job = Job(**kwargs, stop_on_loop=(16, 3))
+        except TypeError:
+            job = Job(**kwargs)
 
     STATE.jobs[req_id] = job
     STATE.sanitizers[req_id] = _StreamSanitizer()
@@ -510,6 +749,15 @@ def _event_from_result(result: dict[str, Any]) -> dict[str, Any] | None:
             text = san.push(text)
         ev["text"] = text
         ev["token_ids"] = _tensor_to_list(result.get("token_ids"))
+        probs = result.get("probs")
+        if probs is not None:
+            ev["probs"] = _tensor_to_list(probs)
+        top_tok = result.get("top_k_tokens")
+        top_pr = result.get("top_k_probs")
+        if top_tok is not None:
+            ev["top_k_tokens"] = _tensor_to_list(top_tok)
+        if top_pr is not None:
+            ev["top_k_probs"] = _tensor_to_list(top_pr)
         if san is not None and san.stopped and not eos:
             ev["eos"] = True
             ev["eos_reason"] = "stop_string"
@@ -639,7 +887,18 @@ def handle(msg: dict[str, Any]) -> None:
             max_tok = int(msg.get("max_num_tokens") or msg.get("max_tokens") or 8192)
             max_batch = int(msg.get("max_batch_size") or msg.get("max_num_seqs") or 256)
             max_chunk = int(msg.get("max_chunk_size") or 2048)
-            _load(path, max_tok, max_batch, max_chunk)
+            _load(
+                path,
+                max_tok,
+                max_batch,
+                max_chunk,
+                tensor_p=bool(msg.get("tensor_p")),
+                cuda_visible_devices=msg.get("cuda_visible_devices"),
+                gpu_memory_utilization=float(msg.get("gpu_memory_utilization") or 0.90),
+                draft_path=msg.get("draft_path") or None,
+                num_draft_tokens=int(msg.get("num_draft_tokens") or 0),
+                ngram_match_min=int(msg.get("ngram_match_min") or 0),
+            )
             _ok(
                 req_id,
                 loaded=True,
@@ -647,7 +906,38 @@ def handle(msg: dict[str, Any]) -> None:
                 max_num_tokens=STATE.max_num_tokens,
                 max_batch_size=STATE.max_batch_size,
                 max_chunk_size=STATE.max_chunk_size,
+                vision=STATE.vision_model is not None,
+                draft=STATE.draft_model is not None,
             )
+            return
+
+        if cmd == "load_lora":
+            path = msg.get("path")
+            if not path:
+                _err("path required", req_id)
+                return
+            _ensure_loras([path])
+            _ok(req_id, loaded=True, path=str(Path(path).resolve()), adapters=list(STATE.loras))
+            return
+
+        if cmd == "unload_lora":
+            path = msg.get("path")
+            if path:
+                key = str(Path(path).resolve())
+                lora = STATE.loras.pop(key, None)
+                if lora is not None:
+                    try:
+                        lora.unload()
+                    except Exception:
+                        pass
+            else:
+                for lora in list(STATE.loras.values()):
+                    try:
+                        lora.unload()
+                    except Exception:
+                        pass
+                STATE.loras.clear()
+            _ok(req_id, unloaded=True)
             return
 
         if cmd == "unload":

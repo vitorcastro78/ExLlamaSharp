@@ -70,9 +70,9 @@ Search Hugging Face for `exl3` (many IDs end in `-exl3`). Admin → **Models** s
 | GGUF / llama.cpp | Ollama blobs, LM Studio GGUF, `*.gguf` |
 | Unquantized Hugging Face | FP16 / BF16 / FP32 `.safetensors` without EXL3 |
 | Other quant formats | EXL2, AWQ, GPTQ, bitsandbytes, INT8/FP8 packs that are not EXL3 |
-| Convert-in-place | **Models → Quantize** is simulated only — there is no EXL3 quantizer in this product yet |
+| Convert-in-place | **Models → Quantize** runs the official ExLlamaV3 converter (`exllamav3.conversion.convert_model`) |
 
-LoRA adapters can be registered in the UI as **metadata**; they are not applied at generation time.
+LoRA adapters registered in the UI are applied at generate time when **Active** (PEFT directory on the worker).
 
 Chat uses the tokenizer’s Hugging Face chat template when present (Llama 3 / ChatML fallbacks otherwise).
 
@@ -151,10 +151,11 @@ Auth: API keys with scopes (`chat`, `completions`, `embeddings`, `admin`). Per-k
 | Backup / restore | POST | Working (SQLite + settings) |
 | Soft restart | POST `/restart` | Working |
 | About | `GET /about` (public) | Working |
-| A/B tests | `/ab*` | **Stub JSON** |
-| HTTP tenants | `/tenants*` | **Stub** (UI can still write DB tenants) |
-| HTTP LoRA adapters | `/adapters*` | **Stub** (metadata UI only) |
-| Quantize job | `POST /models/quantize` | **Simulated progress** — no real quantizer yet |
+| A/B tests | `/ab*` | Working (CRUD + vote; routed on `/v1`) |
+| HTTP tenants | `/tenants*` | Working (CRUD + quotas) |
+| HTTP LoRA adapters | `/adapters*` | Working (register / activate / generate) |
+| Quantize job | `POST /models/quantize` | Working (EXL3 convert; exclusive GPU) |
+| Support bundle | `GET /support-bundle` | Working |
 
 Ops (no API key): `GET /health`, `GET /ready`, `GET /metrics` (Prometheus).
 
@@ -251,19 +252,9 @@ Username/password for the Admin UI. Default seed on a fresh database: `admin` / 
 - PWA manifest / service worker on the Admin UI
 - Self-contained publish (no .NET SDK on the target PC)
 
-### Still stub / partial
+### Not implemented (501)
 
-These exist in the UI or HTTP surface but are **not** full production features:
-
-- HTTP A/B testing (`/api/v1/ab*`)
-- HTTP tenants (`/api/v1/tenants*`) — DB rows exist; request isolation is incomplete
-- HTTP LoRA adapters (`/api/v1/adapters*`) — list/register metadata only
-- Quantize jobs — simulated progress (no EXL3 quantizer pipeline)
-- Multi-GPU tensor/pipeline parallelism and speculative decoding — settings only
-- Tools / JSON-schema tool calling — not end-to-end
-- Embeddings — deterministic stub vectors
-- Metrics charts — placeholders
-- OpenAI extras (images, audio, …) — **501**
+OpenAI images, audio, and assistants routes remain **501** with a shaped error. GGUF / Linux / AMD are out of scope.
 
 ---
 

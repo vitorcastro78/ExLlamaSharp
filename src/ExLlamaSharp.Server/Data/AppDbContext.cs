@@ -169,6 +169,7 @@ public sealed class AppDbContext : DbContext
             e.Property(x => x.Pattern).IsRequired();
             e.Property(x => x.Action).HasMaxLength(32).IsRequired();
             e.Property(x => x.Category).HasMaxLength(64).IsRequired();
+            e.Property(x => x.TenantId).HasMaxLength(64).IsRequired();
         });
 
         modelBuilder.Entity<BackupHistory>(e =>

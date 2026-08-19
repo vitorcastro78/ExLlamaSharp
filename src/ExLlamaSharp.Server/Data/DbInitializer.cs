@@ -9,6 +9,15 @@ public static class DbInitializer
     public static async Task InitializeAsync(AppDbContext db, ILogger logger, CancellationToken cancellationToken = default)
     {
         await db.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
+        var dataSource = db.Database.GetDbConnection().DataSource;
+        if (!string.IsNullOrWhiteSpace(dataSource))
+        {
+            var root = Path.GetDirectoryName(dataSource);
+            if (!string.IsNullOrWhiteSpace(root))
+            {
+                SchemaPatcher.Apply(root);
+            }
+        }
 
         await SeedTenantAsync(db, cancellationToken).ConfigureAwait(false);
         await SeedSettingsAsync(db, cancellationToken).ConfigureAwait(false);
@@ -162,59 +171,17 @@ public static class DbInitializer
             },
             new ModelLibraryEntry
             {
-                Id = "llama-3.1-8b-instruct",
-                RepoId = "meta-llama/Meta-Llama-3.1-8B-Instruct",
+                Id = "minicpm5-1b-exl3",
+                RepoId = "turboderp/MiniCPM5-1B-exl3",
                 Branch = "main",
-                DisplayName = "Llama 3.1 8B Instruct",
-                Description = "Meta Llama 3.1 8B instruction-tuned model for chat and coding.",
-                Tags = "chat,instruct,8b,llama",
-                Architecture = "LlamaForCausalLM",
-                Parameters = "8B",
-                ContextLength = 128_000,
-                License = "llama3.1",
-                RecommendedBits = "4.0,3.5",
-            },
-            new ModelLibraryEntry
-            {
-                Id = "mistral-7b-instruct",
-                RepoId = "mistralai/Mistral-7B-Instruct-v0.3",
-                Branch = "main",
-                DisplayName = "Mistral 7B Instruct",
-                Description = "Mistral 7B instruction-tuned model — fast and capable for general chat.",
-                Tags = "chat,instruct,7b,mistral",
-                Architecture = "MistralForCausalLM",
-                Parameters = "7B",
+                DisplayName = "MiniCPM5 1B (EXL3, vision)",
+                Description = "Compact EXL3 multimodal model for chat and image_url tests.",
+                Tags = "chat,instruct,1b,vision,exl3,demo",
+                Architecture = "MiniCPM",
+                Parameters = "1B",
                 ContextLength = 32_768,
                 License = "apache-2.0",
-                RecommendedBits = "4.0,3.5",
-            },
-            new ModelLibraryEntry
-            {
-                Id = "phi-4",
-                RepoId = "microsoft/phi-4",
-                Branch = "main",
-                DisplayName = "Phi-4",
-                Description = "Microsoft Phi-4 — compact high-quality reasoning model.",
-                Tags = "chat,instruct,reasoning,phi",
-                Architecture = "Phi3ForCausalLM",
-                Parameters = "14B",
-                ContextLength = 16_384,
-                License = "mit",
-                RecommendedBits = "4.0,3.5",
-            },
-            new ModelLibraryEntry
-            {
-                Id = "qwen-2.5-7b-instruct",
-                RepoId = "Qwen/Qwen2.5-7B-Instruct",
-                Branch = "main",
-                DisplayName = "Qwen 2.5 7B Instruct",
-                Description = "Alibaba Qwen 2.5 7B instruction-tuned with strong multilingual support.",
-                Tags = "chat,instruct,7b,qwen,multilingual",
-                Architecture = "Qwen2ForCausalLM",
-                Parameters = "7B",
-                ContextLength = 32_768,
-                License = "apache-2.0",
-                RecommendedBits = "4.0,3.5",
+                RecommendedBits = "4.0",
             });
     }
 }
