@@ -69,7 +69,31 @@ Backups do **not** include multi‑GB weight files — back up the `models\` fol
    - `model` (MP) — whole models on different devices (routing / multi-model)
 4. Restart service and load the model again.
 
-Server helpers: `MultiGpuPlanner` validates device lists and maps modes for the native engine config. NCCL / full TP-PP production paths depend on the native CUDA build (not stub).
+Server helpers: `MultiGpuPlanner` validates device lists and maps modes for the native engine config. Tensor parallel on the ExLlamaV3 worker activates when two or more devices are listed in `CudaVisibleDevices`. Full NCCL / pipeline / model-parallel production paths depend on the native CUDA build (not stub).
+
+## A/B tests
+
+1. Open **Metrics** → **A/B** tab (or use `/api/v1/ab`).
+2. Create a test with two model aliases (A and B) and optional traffic split.
+3. Clients send `model` set to the test name or id on `/v1/chat/completions`; the server routes to A or B.
+4. Record votes via `POST /api/v1/ab/vote` for comparison metrics.
+5. A/B definitions are included in backup ZIPs.
+
+## Multi-tenancy
+
+1. Enable **Multi-tenancy** under Settings → Features.
+2. Create tenants under **Tenants** (`/admin/tenants`) with id, name, and optional subdomain.
+3. Assign users and API keys to a tenant; set per-tenant quotas (users, keys, models).
+4. Requests are scoped by API-key tenant, `X-Tenant-ID` header, `/t/{id}/…` path prefix, or subdomain. Admins may cross tenants.
+5. Conversations, adapters, and audit rows are tenant-scoped when enabled.
+
+## LoRA adapters
+
+1. Place or copy a PEFT adapter folder under `%ProgramData%\ExLlamaSharp\adapters\` (or register a path).
+2. UI: **Adapters** → register folder → **Activate**.
+3. The ExLlamaV3 worker loads the adapter with `LoRA.from_directory` on the next generate call.
+4. Deactivate or switch adapters without reloading the base model.
+5. API: `GET/POST/DELETE /api/v1/adapters`, `POST /api/v1/adapters/{id}/activate`.
 
 ## Webhooks
 
@@ -102,3 +126,4 @@ Retries up to 3 times on failure. Use for job completion, alerts, or SIEM hooks.
 - [troubleshooting.md](troubleshooting.md)
 - [api-reference.md](api-reference.md)
 - [architecture.md](architecture.md)
+- [ux-testing-checklist.md](ux-testing-checklist.md)

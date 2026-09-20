@@ -350,6 +350,8 @@ More detail: [docs/architecture.md](docs/architecture.md).
 - [API Reference](docs/api-reference.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Architecture](docs/architecture.md)
+- [E2E test plan](tests/e2e/PLAN.md)
+- [UX testing checklist](docs/ux-testing-checklist.md)
 - [Packaging](packaging/README.md)
 - Swagger UI in Development: `/swagger`
 
@@ -365,7 +367,12 @@ More detail: [docs/architecture.md](docs/architecture.md).
 | OpenAI-compatible API | Yes | Yes | Yes | Yes |
 | No Docker required | Yes | No* | No* | Yes |
 | EXL3 on NVIDIA | Yes (worker) | No | No | Partial |
+| LoRA adapters (admin UI) | Yes | No | DIY | Limited |
+| A/B model routing | Yes | No | DIY | No |
+| Team / tenant management | Yes | No | DIY | No |
 | Non-technical setup wizard | Yes | Yes | No | Yes |
+
+Full table: [docs/comparison.md](docs/comparison.md).
 
 \*Typical production installs often use containers or Linux hosts.
 

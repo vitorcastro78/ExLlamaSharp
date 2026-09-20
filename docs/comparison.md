@@ -9,11 +9,13 @@ Positioning: **Ollama’s ease + vLLM-class multi-user performance + enterprise 
 | Web UI admin | Yes (Blazor PWA) | No | No (API only) | Yes (desktop) |
 | OpenAI-compatible API | Yes | Yes | Yes | Yes |
 | No Docker required | Yes | Yes* | Typically containers/Linux | Yes |
-| Multi-GPU (tensor parallel) | Yes (`tensor_p`; pipeline/model refused) | Limited | Yes | Limited |
+| Multi-GPU (tensor parallel) | Yes (`tensor_p` on worker) | Limited | Yes | Limited |
 | Team / tenant management | Yes | No | DIY | No |
+| LoRA adapters (admin UI) | Yes | No | DIY | Limited |
+| A/B model routing | Yes | No | DIY | No |
 | Non-technical friendly | Yes (wizard + UI) | Yes | No | Yes |
-| Team / tenant management | Yes | No | DIY | No |
 | API keys, quotas, audit | Yes | Basic | DIY / gateway | Basic |
+| EXL3 on NVIDIA | Yes (ExLlamaV3 worker) | No | No | Partial |
 | Free & open source | Yes (Apache 2.0) | Yes | Yes | Free tier / proprietary app |
 | Best fit | Windows office GPU box | Single-user / simple local | Linux clusters | Desktop hobby / local chat |
 

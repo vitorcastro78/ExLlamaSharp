@@ -1,6 +1,7 @@
 ﻿# UX Testing Checklist (Small Business)
 
-Run with a non-technical admin before release.
+**Release target:** 1.2.0  
+Run with a non-technical admin before each stable release.
 
 ## 5-minute install
 - [ ] Run Check-Requirements.ps1
@@ -10,9 +11,10 @@ Run with a non-technical admin before release.
 - [ ] Dashboard shows healthy status
 
 ## Models
-- [ ] Library cards filter by VRAM
+- [ ] Library cards show **Fits / Tight / Too large** VRAM badge
 - [ ] Download / import flow shows progress (real EXL3 convert / HF pull)
 - [ ] Activate model without editing config files
+- [ ] EXL3 repos on bitrate branches (e.g. `4.0bpw`) download weights, not README-only
 
 ## Team & keys
 - [ ] Invite team member from `/team`
@@ -25,10 +27,24 @@ Run with a non-technical admin before release.
 - [ ] `/diagnostics` Run Health Check + Test Inference
 - [ ] Export support bundle works
 
+## Advanced (sidebar toggle)
+- [ ] `/adapters` — register PEFT folder, set Active, generate uses adapter
+- [ ] `/dashboard/metrics` — A/B tab: create test, `/v1` routes to model A or B
+- [ ] `/admin/tenants` — create tenant; multi-tenancy toggle in Settings
+- [ ] `/logs` — live tail + filter
+
 ## Progressive disclosure
 - [ ] Simple dashboard by default
 - [ ] Advanced metrics toggle
 - [ ] Onboarding tour can be skipped and restarted
+
+## Automated regression (developers)
+
+```powershell
+dotnet test --filter FullyQualifiedName~E2eFeatureMatrix -c Release
+```
+
+See [tests/e2e/PLAN.md](../tests/e2e/PLAN.md) for the full feature matrix.
 
 ## Pass criteria
 Admin completes first successful OpenAI request in under 5 minutes without editing JSON/env files.
