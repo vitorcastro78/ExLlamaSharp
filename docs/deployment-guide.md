@@ -1,6 +1,6 @@
 ﻿# ExLlamaSharp — Deployment Guide
 
-**Product release:** 1.2.0  
+**Version:** 2.0  
 **Audience:** IT Administrators, DevOps
 
 ---
@@ -124,4 +124,4 @@ powershell -File Uninstall.ps1 -RemoveData   # also removes %ProgramData%
 | exllamav3 Python won't compile (VS 2025) | See [vs2025-cuda-issue.md](vs2025-cuda-issue.md) — native backend works fine |
 | Service won't start | Logs at `%ProgramData%\ExLlamaSharp\logs\` |
 
-More: [INSTALL.md](INSTALL.md) · [packaging/README.md](../packaging/README.md) · [ux-testing-checklist.md](ux-testing-checklist.md)
+More: [INSTALL.md](INSTALL.md) · [packaging/README.md](../packaging/README.md)

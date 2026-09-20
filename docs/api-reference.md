@@ -135,7 +135,5 @@ Common HTTP codes: `400` validation, `401` auth, `404` missing, `429` rate limit
 
 ## Related
 
-- [admin-guide.md](admin-guide.md) — keys, webhooks, multi-GPU, A/B, tenants, LoRA
-- [architecture.md](architecture.md) — stack and request flow
-- [tests/e2e/PLAN.md](../tests/e2e/PLAN.md) — automated feature matrix
+- [admin-guide.md](admin-guide.md) — keys, webhooks, multi-GPU
 - UI: `/diagnostics`, in-app API guide
