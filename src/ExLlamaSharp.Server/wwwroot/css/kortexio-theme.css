@@ -272,8 +272,10 @@ html, body {
 
 .kx-content {
   padding: 1.75rem 2rem 2.5rem;
-  flex: 1;
-  max-width: 1200px;
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: none !important;
+  box-sizing: border-box;
 }
 
 .kx-loading-banner {

@@ -174,7 +174,7 @@ public static class AdminEndpoints
         string? q,
         CancellationToken ct)
     {
-        var hits = await hf.SearchAsync(q ?? "exl3", 40, ct).ConfigureAwait(false);
+        var hits = await hf.SearchAsync(q ?? "exl3", ct: ct).ConfigureAwait(false);
         return Results.Json(new
         {
             query = string.IsNullOrWhiteSpace(q) ? "exl3" : q,

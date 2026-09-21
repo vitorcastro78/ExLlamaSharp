@@ -1,4 +1,5 @@
 @page "/models"
+@implements IDisposable
 @inject AppDbContext Db
 @inject EngineHostService Engine
 @inject ModelInventoryService Inventory
@@ -34,12 +35,24 @@
                     <label class="form-label">Search Hugging Face</label>
                     <input class="form-control" @bind="_hfQuery" @bind:event="oninput" placeholder="exl3, llama, qwen…" @onkeydown="OnSearchKey" />
                 </div>
+                <div style="min-width: 9rem;">
+                    <label class="form-label">Filter results</label>
+                    <input class="form-control" @bind="_localFilter" @bind:event="oninput" @bind:after="OnLocalFilterChanged" placeholder="Narrow list…" />
+                </div>
                 <button class="btn btn-primary" disabled="@_searching" @onclick="SearchHuggingFaceAsync">
                     @(_searching ? "Searching…" : "Search")
                 </button>
             </div>
             <p class="form-text mb-0 mt-2">
                 Prefer repos with <code>exl3</code> in the name. Gated models need a token in Settings → Hugging Face.
+                @if (_hfHits.Count > 0)
+                {
+                    <span> · @_hfHits.Count from Hub</span>
+                    @if (FilteredCount != _hfHits.Count)
+                    {
+                        <span> · @FilteredCount after filter</span>
+                    }
+                }
             </p>
         </div>
     </div>
@@ -51,27 +64,66 @@
         <div class="card-body p-0">
             <table class="table-clean">
                 <thead>
-                    <tr><th>Name</th><th>Repo</th><th>Params</th><th>Size</th><th>VRAM</th><th></th></tr>
+                    <tr>
+                        <th class="sortable" @onclick='() => ToggleSort(LibSort.Name)'>Name @SortMark(LibSort.Name)</th>
+                        <th class="sortable" @onclick='() => ToggleSort(LibSort.Repo)'>Repo @SortMark(LibSort.Repo)</th>
+                        <th class="sortable" @onclick='() => ToggleSort(LibSort.Params)'>Params @SortMark(LibSort.Params)</th>
+                        <th class="sortable col-size" @onclick='() => ToggleSort(LibSort.Size)'>Size @SortMark(LibSort.Size)</th>
+                        <th class="sortable" @onclick='() => ToggleSort(LibSort.Downloads)'>Downloads @SortMark(LibSort.Downloads)</th>
+                        <th class="sortable col-vram" @onclick='() => ToggleSort(LibSort.Vram)'>VRAM @SortMark(LibSort.Vram)</th>
+                        <th></th>
+                    </tr>
                 </thead>
                 <tbody>
-                    @if (_hfHits.Count == 0 && !_searching)
+                    @if (_searching)
                     {
-                        <tr><td colspan="6" class="text-muted">No Hugging Face results. Try “exl3” or check your network / HF token.</td></tr>
+                        <tr><td colspan="7" class="text-muted">Searching Hugging Face…</td></tr>
                     }
-                    @foreach (var m in _hfHits)
+                    else if (FilteredCount == 0)
                     {
-                        var fit = VramFit.Evaluate(m.SizeBytes, _gpu, _gpuUtil);
-                        <tr>
-                            <td>@m.DisplayName</td>
-                            <td><code>@m.RepoId</code></td>
-                            <td>@(m.ParameterLabel ?? "—")</td>
-                            <td>@(m.SizeBytes is null ? "…" : m.SizeBytes > 0 ? HuggingFaceCatalogService.FormatBytes(m.SizeBytes.Value) : "—")</td>
-                            <td><span class="badge-status @fit.BadgeClass" title="@fit.Detail">@fit.Label</span></td>
-                            <td><button class="btn btn-sm btn-outline-primary" disabled="@_pulling" @onclick="() => PullAsync(m.RepoId, m.DisplayName)">Download</button></td>
-                        </tr>
+                        <tr><td colspan="7" class="text-muted">No Hugging Face results. Try “exl3” or check your network / HF token.</td></tr>
+                    }
+                    else
+                    {
+                        @foreach (var m in VisibleHits)
+                        {
+                            var fit = VramFit.Evaluate(m.SizeBytes, _gpu, _gpuUtil);
+                            <tr>
+                                <td>@m.DisplayName</td>
+                                <td><code>@m.RepoId</code></td>
+                                <td>@(m.ParameterLabel ?? "—")</td>
+                                <td class="col-size">@(m.SizeBytes is null ? "…" : m.SizeBytes > 0 ? HuggingFaceCatalogService.FormatBytes(m.SizeBytes.Value) : "—")</td>
+                                <td>@m.Downloads.ToString("N0")</td>
+                                <td class="col-vram"><span class="badge-status @fit.BadgeClass" title="@fit.Detail">@fit.Label</span></td>
+                                <td><button class="btn btn-sm btn-outline-primary" disabled="@_pulling" @onclick="() => PullAsync(m.RepoId, m.DisplayName)">Download</button></td>
+                            </tr>
+                        }
                     }
                 </tbody>
             </table>
+            @if (!_searching && FilteredCount > 0)
+            {
+                <div class="list-pager">
+                    <div class="list-pager-meta">
+                        Showing @RangeStart.ToString("N0")–@RangeEnd.ToString("N0") of @FilteredCount.ToString("N0")
+                    </div>
+                    <div class="list-pager-controls">
+                        <button class="btn btn-sm btn-outline-secondary" disabled="@(_page <= 1)" @onclick="() => GoPage(_page - 1)">Previous</button>
+                        @foreach (var p in PageWindow)
+                        {
+                            if (p < 0)
+                            {
+                                <span class="list-pager-ellipsis">…</span>
+                            }
+                            else
+                            {
+                                <button class="btn btn-sm btn-outline-secondary @(p == _page ? "active-page" : "")" @onclick="() => GoPage(p)">@p</button>
+                            }
+                        }
+                        <button class="btn btn-sm btn-outline-secondary" disabled="@(_page >= TotalPages)" @onclick="() => GoPage(_page + 1)">Next</button>
+                    </div>
+                </div>
+            }
         </div>
     </div>
 }
@@ -87,7 +139,7 @@ else if (Tab == "mine")
         <div class="card-body p-0">
             <table class="table-clean">
                 <thead>
-                    <tr><th>Alias</th><th>Path</th><th>Size</th><th>Quant</th><th>VRAM</th><th></th></tr>
+                    <tr><th>Alias</th><th>Path</th><th class="col-size">Size</th><th>Quant</th><th class="col-vram">VRAM</th><th></th></tr>
                 </thead>
                 <tbody>
                     @if (_mine.Count == 0)
@@ -100,9 +152,9 @@ else if (Tab == "mine")
                         <tr>
                             <td>@(m.Alias ?? m.Id.ToString("N")[..8])</td>
                             <td><code>@m.Path</code></td>
-                            <td>@m.SizeGb.ToString("0.0") GB</td>
+                            <td class="col-size">@m.SizeGb.ToString("0.0") GB</td>
                             <td>@(m.QuantMode ?? "—")</td>
-                            <td><span class="badge-status @fit.BadgeClass" title="@fit.Detail">@fit.Label</span></td>
+                            <td class="col-vram"><span class="badge-status @fit.BadgeClass" title="@fit.Detail">@fit.Label</span></td>
                             <td>
                                 <button class="btn btn-sm btn-primary" @onclick="() => LoadModel(m)">Load</button>
                             </td>
@@ -142,18 +194,113 @@ else
 }
 
 @code {
+    private enum LibSort { Name, Repo, Params, Size, Downloads, Vram }
+
+    /// <summary>Same page size as the Hugging Face models hub list.</summary>
+    private const int PageSize = 30;
+
     private string Tab = "library";
     private List<HuggingFaceModelHit> _hfHits = [];
     private List<ModelRecord> _mine = [];
     private string _importPath = "";
     private string _importAlias = "";
     private string _hfQuery = "exl3";
+    private string _localFilter = "";
     private string? _msg;
     private bool _searching;
     private bool _pulling;
     private GpuSnapshot? _gpu;
     private double _gpuUtil = VramFitService.DefaultGpuUtilization;
     private string _gpuCaption = "Reading GPU VRAM…";
+
+    private LibSort _sort = LibSort.Downloads;
+    private bool _sortDesc = true;
+    private int _page = 1;
+    private CancellationTokenSource? _enrichCts;
+
+    private IEnumerable<HuggingFaceModelHit> FilteredHits
+    {
+        get
+        {
+            IEnumerable<HuggingFaceModelHit> q = _hfHits;
+            if (!string.IsNullOrWhiteSpace(_localFilter))
+            {
+                var f = _localFilter.Trim();
+                q = q.Where(m =>
+                    (m.DisplayName?.Contains(f, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (m.RepoId?.Contains(f, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (m.ParameterLabel?.Contains(f, StringComparison.OrdinalIgnoreCase) ?? false)
+                    || (m.Tags?.Contains(f, StringComparison.OrdinalIgnoreCase) ?? false));
+            }
+
+            return _sort switch
+            {
+                LibSort.Name => _sortDesc
+                    ? q.OrderByDescending(m => m.DisplayName, StringComparer.OrdinalIgnoreCase)
+                    : q.OrderBy(m => m.DisplayName, StringComparer.OrdinalIgnoreCase),
+                LibSort.Repo => _sortDesc
+                    ? q.OrderByDescending(m => m.RepoId, StringComparer.OrdinalIgnoreCase)
+                    : q.OrderBy(m => m.RepoId, StringComparer.OrdinalIgnoreCase),
+                LibSort.Params => _sortDesc
+                    ? q.OrderByDescending(ParamSortKey)
+                    : q.OrderBy(ParamSortKey),
+                LibSort.Size => _sortDesc
+                    ? q.OrderByDescending(m => m.SizeBytes ?? -1)
+                    : q.OrderBy(m => m.SizeBytes ?? long.MaxValue),
+                LibSort.Vram => _sortDesc
+                    ? q.OrderByDescending(VramSortKey)
+                    : q.OrderBy(VramSortKey),
+                _ => _sortDesc
+                    ? q.OrderByDescending(m => m.Downloads)
+                    : q.OrderBy(m => m.Downloads),
+            };
+        }
+    }
+
+    private int FilteredCount => FilteredHits.Count();
+    private int TotalPages => Math.Max(1, (int)Math.Ceiling(FilteredCount / (double)PageSize));
+    private int RangeStart => FilteredCount == 0 ? 0 : ((_page - 1) * PageSize) + 1;
+    private int RangeEnd => Math.Min(_page * PageSize, FilteredCount);
+
+    private IEnumerable<HuggingFaceModelHit> VisibleHits =>
+        FilteredHits.Skip((_page - 1) * PageSize).Take(PageSize);
+
+    private IEnumerable<int> PageWindow
+    {
+        get
+        {
+            var total = TotalPages;
+            if (total <= 7)
+            {
+                for (var i = 1; i <= total; i++)
+                {
+                    yield return i;
+                }
+
+                yield break;
+            }
+
+            yield return 1;
+            var start = Math.Max(2, _page - 1);
+            var end = Math.Min(total - 1, _page + 1);
+            if (start > 2)
+            {
+                yield return -1;
+            }
+
+            for (var i = start; i <= end; i++)
+            {
+                yield return i;
+            }
+
+            if (end < total - 1)
+            {
+                yield return -1;
+            }
+
+            yield return total;
+        }
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -194,10 +341,91 @@ else
         }
     }
 
+    private void OnLocalFilterChanged()
+    {
+        _page = 1;
+        QueueEnrichVisiblePage();
+    }
+
+    private void ToggleSort(LibSort column)
+    {
+        if (_sort == column)
+        {
+            _sortDesc = !_sortDesc;
+        }
+        else
+        {
+            _sort = column;
+            _sortDesc = column is LibSort.Downloads or LibSort.Size;
+        }
+
+        _page = 1;
+        QueueEnrichVisiblePage();
+    }
+
+    private MarkupString SortMark(LibSort column)
+    {
+        if (_sort != column)
+        {
+            return new MarkupString("");
+        }
+
+        return new MarkupString(_sortDesc ? "<span class=\"sort-ind\">↓</span>" : "<span class=\"sort-ind\">↑</span>");
+    }
+
+    private void GoPage(int page)
+    {
+        _page = Math.Clamp(page, 1, TotalPages);
+        QueueEnrichVisiblePage();
+    }
+
+    private static double ParamSortKey(HuggingFaceModelHit m)
+    {
+        var label = m.ParameterLabel;
+        if (string.IsNullOrWhiteSpace(label))
+        {
+            return -1;
+        }
+
+        // "7B", "1.5B", "70B", "405B"
+        var s = label.Trim();
+        var mult = 1d;
+        if (s.EndsWith("B", StringComparison.OrdinalIgnoreCase))
+        {
+            mult = 1e9;
+            s = s[..^1];
+        }
+        else if (s.EndsWith("M", StringComparison.OrdinalIgnoreCase))
+        {
+            mult = 1e6;
+            s = s[..^1];
+        }
+
+        return double.TryParse(s, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var n)
+            ? n * mult
+            : 0;
+    }
+
+    private int VramSortKey(HuggingFaceModelHit m)
+    {
+        var kind = VramFit.Evaluate(m.SizeBytes, _gpu, _gpuUtil).Kind;
+        return kind switch
+        {
+            VramFitKind.Fits => 0,
+            VramFitKind.Tight => 1,
+            VramFitKind.TooLarge => 2,
+            VramFitKind.Pending => 3,
+            _ => 4,
+        };
+    }
+
     private async Task SearchHuggingFaceAsync()
     {
         _searching = true;
         _msg = null;
+        _page = 1;
+        CancelEnrich();
         try
         {
             _hfHits = (await HuggingFace.SearchAsync(_hfQuery)).ToList();
@@ -207,7 +435,7 @@ else
             }
             else
             {
-                _ = EnrichLibraryAsync();
+                QueueEnrichVisiblePage();
             }
         }
         catch (Exception ex)
@@ -221,19 +449,66 @@ else
         }
     }
 
-    private async Task EnrichLibraryAsync()
+    private void QueueEnrichVisiblePage() => _ = EnrichVisiblePageAsync();
+
+    /// <summary>
+    /// Fetch Size/VRAM metadata only for the current page (HF tree calls are expensive).
+    /// </summary>
+    private async Task EnrichVisiblePageAsync()
     {
-        var snapshot = _hfHits;
+        CancelEnrich();
+        _enrichCts = new CancellationTokenSource();
+        var ct = _enrichCts.Token;
+
+        List<HuggingFaceModelHit> pending;
         try
         {
-            await HuggingFace.EnrichHitsAsync(snapshot);
-            await InvokeAsync(StateHasChanged);
+            pending = VisibleHits.Where(h => h.SizeBytes is null).ToList();
         }
         catch
         {
-            // size is optional; params from the repo name already show
+            return;
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await HuggingFace.EnrichHitsAsync(pending, ct).ConfigureAwait(false);
+            if (!ct.IsCancellationRequested)
+            {
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Navigated away / new search.
+        }
+        catch
+        {
+            // Size is optional; params from the repo name already show.
         }
     }
+
+    private void CancelEnrich()
+    {
+        try
+        {
+            _enrichCts?.Cancel();
+        }
+        catch
+        {
+            // ignore
+        }
+
+        _enrichCts?.Dispose();
+        _enrichCts = null;
+    }
+
+    public void Dispose() => CancelEnrich();
 
     private async Task ReloadAsync()
     {

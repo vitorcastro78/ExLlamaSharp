@@ -77,9 +77,14 @@ public sealed class HuggingFaceCatalogService
         return null;
     }
 
+    /// <summary>
+    /// Search the Hub and follow Link pagination until every matching model is returned.
+    /// </summary>
+    /// <param name="query">Hub search string; defaults to <c>exl3</c>.</param>
+    /// <param name="pageSize">Page size per Hub request (Hub caps around 100).</param>
     public async Task<IReadOnlyList<HuggingFaceModelHit>> SearchAsync(
         string query,
-        int limit = 40,
+        int pageSize = 100,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(query))
@@ -87,39 +92,65 @@ public sealed class HuggingFaceCatalogService
             query = "exl3";
         }
 
-        limit = Math.Clamp(limit, 1, 80);
-        var url =
+        pageSize = Math.Clamp(pageSize, 1, 100);
+        var nextUrl =
             $"https://huggingface.co/api/models?search={Uri.EscapeDataString(query)}" +
-            $"&sort=downloads&direction=-1&limit={limit}";
+            $"&sort=downloads&direction=-1&limit={pageSize}";
 
         var client = _http.CreateClient("huggingface");
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        req.Headers.UserAgent.ParseAdd("ExLlamaSharp/1.0");
         var token = ResolveToken(_config);
-        if (!string.IsNullOrWhiteSpace(token))
-        {
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        }
-
-        using var res = await client.SendAsync(req, ct).ConfigureAwait(false);
-        var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        if (!res.IsSuccessStatusCode)
-        {
-            _logger.LogWarning("Hugging Face search failed {Status}: {Body}", (int)res.StatusCode, body);
-            throw new InvalidOperationException(
-                $"Hugging Face returned {(int)res.StatusCode}. " +
-                (res.StatusCode == System.Net.HttpStatusCode.TooManyRequests
-                    ? "Rate limited — set HF_TOKEN (Settings or env) for higher limits."
-                    : body.Length > 240 ? body[..240] : body));
-        }
-
-        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "[]" : body);
         var hits = new List<HuggingFaceModelHit>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Safety: Hub pagination should terminate; avoid runaway loops.
+        const int maxPages = 200;
+
+        for (var page = 0; page < maxPages && !string.IsNullOrWhiteSpace(nextUrl); page++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, nextUrl);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            req.Headers.UserAgent.ParseAdd("ExLlamaSharp/1.0");
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            }
+
+            using var res = await client.SendAsync(req, ct).ConfigureAwait(false);
+            var body = await res.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (!res.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Hugging Face search failed {Status}: {Body}", (int)res.StatusCode, body);
+                throw new InvalidOperationException(
+                    $"Hugging Face returned {(int)res.StatusCode}. " +
+                    (res.StatusCode == System.Net.HttpStatusCode.TooManyRequests
+                        ? "Rate limited — set HF_TOKEN (Settings or env) for higher limits."
+                        : body.Length > 240 ? body[..240] : body));
+            }
+
+            AppendSearchHits(body, hits, seenIds);
+            nextUrl = GetNextPageUrl(res) ?? "";
+        }
+
+        if (!string.IsNullOrWhiteSpace(nextUrl))
+        {
+            _logger.LogWarning(
+                "Hugging Face search stopped after {MaxPages} pages ({Count} models); more results may exist.",
+                maxPages,
+                hits.Count);
+        }
+
+        return hits;
+    }
+
+    private static void AppendSearchHits(
+        string body,
+        List<HuggingFaceModelHit> hits,
+        HashSet<string> seenIds)
+    {
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "[]" : body);
         foreach (var el in doc.RootElement.EnumerateArray())
         {
             var id = el.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
-            if (string.IsNullOrWhiteSpace(id))
+            if (string.IsNullOrWhiteSpace(id) || !seenIds.Add(id))
             {
                 continue;
             }
@@ -143,22 +174,60 @@ public sealed class HuggingFaceCatalogService
                 ParameterLabel = InferParameterLabel(id) ?? InferParameterLabel(tags),
             });
         }
+    }
 
-        return hits;
+    /// <summary>Parse RFC5988 Link header for <c>rel="next"</c> (Hub pagination).</summary>
+    private static string? GetNextPageUrl(HttpResponseMessage res)
+    {
+        if (!res.Headers.TryGetValues("Link", out var values))
+        {
+            return null;
+        }
+
+        foreach (var header in values)
+        {
+            foreach (var part in header.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!part.Contains("rel=\"next\"", StringComparison.OrdinalIgnoreCase)
+                    && !part.Contains("rel=next", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var start = part.IndexOf('<');
+                var end = part.IndexOf('>');
+                if (start >= 0 && end > start)
+                {
+                    return part[(start + 1)..end].Trim();
+                }
+            }
+        }
+
+        return null;
     }
 
     public async Task EnrichHitsAsync(IEnumerable<HuggingFaceModelHit> hits, CancellationToken ct = default)
     {
-        using var gate = new SemaphoreSlim(4);
+        using var gate = new SemaphoreSlim(6);
         var tasks = hits.Select(async hit =>
         {
+            if (hit.SizeBytes is not null)
+            {
+                return;
+            }
+
             await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                ct.ThrowIfCancellationRequested();
                 var revision = await ResolveRevisionAsync(hit.RepoId, null, ct).ConfigureAwait(false);
                 var info = await GetRevisionInfoAsync(hit.RepoId, revision, ct).ConfigureAwait(false);
                 hit.SizeBytes = info.BytesTotal;
                 hit.ParameterLabel ??= info.ParameterLabel;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -224,17 +293,17 @@ public sealed class HuggingFaceCatalogService
         const double gb = mb * 1024;
         if (bytes >= gb)
         {
-            return $"{bytes / gb:0.00} GB";
+            return $"{bytes / gb:0.00}\u00a0GB";
         }
 
         if (bytes >= mb)
         {
-            return $"{bytes / mb:0.0} MB";
+            return $"{bytes / mb:0.0}\u00a0MB";
         }
 
         if (bytes >= kb)
         {
-            return $"{bytes / kb:0} KB";
+            return $"{bytes / kb:0}\u00a0KB";
         }
 
         return $"{bytes} B";
